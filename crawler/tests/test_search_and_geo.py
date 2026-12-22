@@ -135,6 +135,17 @@ def test_admin_and_explicit_geonames_disambiguate_city(gz):
     assert gz.resolve_city('Portland', 'US', 'OR', maine.geonameid) is None
 
 
+def test_ambiguity_sees_rivals_below_the_15k_table(gz):
+    """Palmer, MA (18k) was "unambiguous": Palmer, AK (~7k) is missing from the 15k table."""
+    palmer = gz.resolve_city('Palmer', 'US')
+    assert palmer.population > 15000 and palmer.ambiguous is True
+
+
+def test_country_code_accepts_iso_names_and_aliases(gz):
+    assert [gz.country_code(v) for v in ('gb', 'DEU', 'France', 'UK', 'USA')] == ['GB', 'DE', 'FR', 'GB', 'US']
+    assert gz.country_code('Atlantis') == '' and gz.country_code('') == ''
+
+
 def test_unknown_city(gz):
     assert gz.resolve_city('Nowhereville Xyzzy', 'GB') is None
     assert gz.resolve_city('', 'GB') is None
