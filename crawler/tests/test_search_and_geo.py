@@ -191,3 +191,17 @@ def test_manifest_and_environment(tmp_path):
 def test_run_id_format():
     rid = provenance.new_run_id()
     assert len(rid) == len('20261010T120000Z-abcd') and rid[8] == 'T'
+
+
+def test_administrative_seat_without_population_beats_a_village(gz):
+    """The town of Islahiye is listed with population 0; only the 500 table has a 622-person namesake."""
+    city = gz.resolve_city('İslahiye', 'TR')
+    assert city.geonameid == 311104 and city.ambiguous is True
+
+
+def test_geonames_files_are_parsed_once(gz, monkeypatch):
+    gz.resolve_city('Leeds', 'GB', geonameid=2644688)
+    gz.country('GB')
+    monkeypatch.setattr(gz._module.GeonamesCache, '_load_data', lambda *a: pytest.fail('parsed again'))
+    assert gz.resolve_city('Leeds', geonameid=2644688).name == 'Leeds'
+    assert gz.country('FR').iso3 == 'FRA' and gz.country_code('France') == 'FR'

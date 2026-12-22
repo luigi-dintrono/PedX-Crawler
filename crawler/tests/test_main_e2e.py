@@ -14,7 +14,7 @@ TERM = "London driving 4K"  # dashcam profile, English (GB's primary language)
 
 
 def _run_main(pedx, monkeypatch, fake, argv):
-    monkeypatch.setattr(pedx, 'build', lambda *a, **k: fake)
+    monkeypatch.setattr(pedx, 'build_youtube', lambda api_key: fake)
     monkeypatch.setattr(pedx.sys, 'argv', argv)
     pedx.main()
 
@@ -162,14 +162,25 @@ def test_useless_argument_values_are_rejected_before_spending_quota(pedx, tmp_pa
     assert exc.value.code == 2 and fake.counter['search'] == 0
 
 
+@pytest.mark.parametrize('languages', ['en,', '', ' none '])
+def test_blank_language_entries_are_ignored(pedx, tmp_path, monkeypatch, languages):
+    fake = FakeYouTube({}, {})
+    argv = ['prog', '--api-key', 'x', '--cities-file', str(_cities(tmp_path)), '--output', str(tmp_path / 'o.csv')]
+    _run_main(pedx, monkeypatch, fake, [*argv, '--languages', languages])
+    assert fake.counter['search'] > 0
+
+
 def test_append_to_incompatible_file_still_excludes_its_videos(pedx, tmp_path, monkeypatch):
     out = tmp_path / 'out.csv'
     out.write_text('id,city,name\nv1,London,old\n', encoding='utf-8')  # columns in a foreign order
     table = {(TERM, None): {'items': [make_search_item('v1'), make_search_item('v2')]}}
     fake = FakeYouTube(table, {v: make_details(v) for v in ['v1', 'v2']})
     argv = ['prog', '--api-key', 'x', '--cities-file', str(_cities(tmp_path)), '--output', str(out), '--append']
+    (tmp_path / 'out_final.csv').write_text('id\nv2\n', encoding='utf-8')  # not one of the numbered files
     _run_main(pedx, monkeypatch, fake, argv)
     assert [r['id'] for r in read_rows(tmp_path / 'out_1.csv')] == ['v2']
+    _run_main(pedx, monkeypatch, fake, argv)  # diverted again: the first diverted file counts as known, too
+    assert read_rows(tmp_path / 'out_2.csv') == []
 
 
 def test_rejected_key_aborts_after_the_first_city(pedx, tmp_path, monkeypatch, capsys):

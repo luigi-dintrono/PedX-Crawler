@@ -10,6 +10,7 @@ recorded with its search provenance and filter decision under <output dir>/runs/
 
 import argparse
 import csv
+import glob
 import html
 import os
 import re
@@ -31,11 +32,10 @@ from contracts import CONTRACT_FIELDS, IDENTITY_FIELDS, city_identity, contract_
 from dotenv import load_dotenv
 from filter_common import COMMON_NEGATIVE_KEYWORDS, FilterResult, MetadataFilter, time_of_day_from_title
 from gazetteer import Gazetteer
-from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
-from googleapiclient.http import HttpRequest, build_http
 from provenance import DecisionLog, environment_info, new_run_id, redact_argv, utc_now, write_manifest
 from search_profiles import PROFILES, VALID_DEFINITIONS, VALID_DURATIONS, SearchStream, build_streams, resolve_languages
+from youtube_api import build_youtube
 
 # The visual filters are imported lazily inside create_quality_filter() so the heavy ML
 # dependencies (torch, ultralytics, transformers, ...) are only needed when enabled.
@@ -92,28 +92,17 @@ DETAIL_PARTS = 'snippet,contentDetails,statistics,recordingDetails'  # 1 unit pe
 API_RETRIES = 3  # exponential backoff by the client library: 5xx, 429, 403 rateLimitExceeded, network
 
 
-def build_youtube(api_key: str):
-    """YouTube Data API client that sends the key as a header instead of a `key=` URL parameter.
-
-    The client library puts the request URL into every HttpError message and retry warning,
-    so a key in the URL ends up on the console and in saved logs.
-    """
-
-    def keyed_request(*args, headers=None, **kwargs):
-        return HttpRequest(*args, headers={**(headers or {}), 'X-Goog-Api-Key': api_key}, **kwargs)
-
-    return build('youtube', 'v3', http=build_http(), requestBuilder=keyed_request)
-
-
 def is_quota_error(error: HttpError) -> bool:
     return 'quotaExceeded' in str(error)
 
 
 def stops_the_run(error: HttpError) -> bool:
     """Errors every later request would hit too: spent quota, or a key that is invalid or not allowed."""
-    if 'ateLimitExceeded' in str(error):  # still throttled after the retries, but it will recover
+    text = str(error)
+    if re.search('rate_?limit_?exceeded', text, re.I):  # still throttled after the retries, but it will recover
         return False
-    return is_quota_error(error) or error.status_code in (401, 403) or 'API key not valid' in str(error)
+    # An invalid or expired key is a 400 like any other bad request, so only its text identifies it.
+    return is_quota_error(error) or error.status_code in (401, 403) or bool(re.search('api[ _]key', text, re.I))
 
 
 class QuotaTracker:
@@ -628,21 +617,25 @@ def load_cities(file_path: str) -> list[CityEntry]:
 
         City[,CC[,Local name[,admin1 code[,GeoNames ID]]]]
 
-    Quote names that contain a comma ("Washington, D.C.",US). The local name is used in
-    non-English search queries.
+    Quote names that contain a comma ("Washington, D.C.",US). An empty CC or UNKNOWN leaves
+    the country to the gazetteer. The local name is used in non-English search queries.
     """
     entries = []
     try:
         with open(file_path, encoding='utf-8-sig', newline='') as f:
-            lines = [line for line in f if line.strip() and not line.lstrip().startswith('#')]
-        for row in csv.reader(lines, skipinitialspace=True):
+            lines = [line.strip() for line in f if line.strip() and not line.lstrip().startswith('#')]
+        for line in lines:  # one at a time, so an unbalanced quote cannot swallow the following cities
+            try:
+                row = next(csv.reader([line], skipinitialspace=True, strict=True))
+            except csv.Error as e:
+                raise ValueError(f"line {line!r}: {e}") from e
             name, cc, local, admin1, geo = (*(cell.strip() for cell in row), '', '', '', '')[:5]
             if not name:
-                raise ValueError(f"no city name in line {','.join(row)!r}")
+                raise ValueError(f"no city name in line {line!r}")
             entries.append(
                 CityEntry(
                     name=name,
-                    country_code=cc.upper() or None,
+                    country_code=cc.upper() if cc.upper() not in ('', 'UNKNOWN') else None,
                     local_name=local or None,
                     admin1_code=admin1 or None,
                     geonameid=int(geo) if geo else None,
@@ -727,6 +720,13 @@ def load_seen_ids(paths: list[str]) -> set:
         except Exception as e:
             print(f"Warning: could not read '{path}': {e}")
     return seen
+
+
+def numbered_siblings(output_path: str) -> list[str]:
+    """Existing files that `get_unique_filename` named after `output_path` (d.csv -> d_1.csv, d_2.csv)."""
+    stem, ext = os.path.splitext(output_path)
+    numbered = re.compile(re.escape(os.path.basename(stem)) + r'_\d+' + re.escape(ext))
+    return [p for p in glob.glob(f'{glob.escape(stem)}_*{glob.escape(ext)}') if numbered.fullmatch(os.path.basename(p))]
 
 
 def get_unique_filename(output_path: str) -> str:
@@ -1059,8 +1059,9 @@ def validate_args(parser: argparse.ArgumentParser, args, profile) -> None:
         parser.error(f"--since ({args.since}) must be before --until ({args.until})")
     if args.min_duration and args.max_duration and args.min_duration > args.max_duration:
         parser.error(f"--min-duration ({args.min_duration}) exceeds --max-duration ({args.max_duration})")
-    if args.languages not in ('auto', 'none'):
-        unknown = [c.strip() for c in args.languages.split(',') if not profile.templates(c.strip())]
+    if args.languages.strip() not in ('auto', 'none'):
+        codes = [c.strip() for c in args.languages.split(',') if c.strip()]
+        unknown = [c for c in codes if not profile.templates(c)]
         if unknown:
             parser.error(
                 f"--languages: the {profile.name} profile has no query templates for {', '.join(unknown)}; "
@@ -1261,8 +1262,10 @@ def main():
     manifest['output_csv'] = actual_output_path
     write_manifest(manifest_path, manifest)
     exclude_paths = list(args.exclude_existing or [])
-    if args.append:  # appending is idempotent, also when an incompatible file was diverted
-        exclude_paths += {args.output, actual_output_path}
+    if args.append:
+        exclude_paths.append(args.output)
+        if actual_output_path != args.output:  # diverted: earlier runs were diverted to a sibling, too
+            exclude_paths += numbered_siblings(args.output)
     global_seen = load_seen_ids(exclude_paths)
     if global_seen:
         print(f"Excluding {len(global_seen):,} already-known video ID(s) from prior CSV(s)")

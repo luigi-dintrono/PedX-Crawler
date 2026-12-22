@@ -58,7 +58,7 @@ def pedx(monkeypatch):
     """The crawler module. No test may read a real .env file or reach the network."""
     module = _load('pedx-crawler.py', 'pedx_under_test')
     monkeypatch.setattr(module, 'load_dotenv', lambda *a, **k: None)
-    monkeypatch.setattr(module, 'build', lambda *a, **k: None)
+    monkeypatch.setattr(module, 'build_youtube', lambda api_key: None)
     return module
 
 

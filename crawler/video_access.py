@@ -76,7 +76,11 @@ def resolve_stream(
     video_url: str, max_height: int = 720, cookies_file: str | None = None, js_runtime: str | None = None
 ) -> Stream:
     """Pick a format with yt-dlp and return its direct URL (no download)."""
-    info = _downloader(max_height, cookies_file, js_runtime).extract_info(video_url, download=False)
+    downloader = _downloader(max_height, cookies_file, js_runtime)
+    try:
+        info = downloader.extract_info(video_url, download=False)
+    finally:
+        downloader.save_cookies()  # YouTube rotates them; the shared instance is never closed
     chosen = (info.get('requested_formats') or [info])[0]  # the video part of a merge
     if not chosen.get('url'):
         raise RuntimeError('yt-dlp returned no direct URL for the selected format')
@@ -116,6 +120,8 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(max(0, end - start + 1)))
         if partial:
             self.send_header('Content-Range', f'bytes {start}-{end}/{self.server.total}')
+        if self.close_connection:  # unannounced, ffmpeg reuses the closed socket and every seek fails
+            self.send_header('Connection', 'close')
         self.end_headers()
 
     def do_HEAD(self):

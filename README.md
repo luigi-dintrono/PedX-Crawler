@@ -82,8 +82,9 @@ location**. `city_id` / `searched_city_id` are `geonames:<id>` when an unambiguo
 gazetteer match or explicit ID is available; otherwise they are deterministic
 `place:<country>:<admin1>:<name>` keys. Tokens use NFKD normalization, remove
 combining marks, casefold, replace non-alphanumeric runs with `-`, and use
-`unknown` for empty components. Supply an admin1 code or GeoNames ID for ambiguous
-places. Search relevance, an uploader geotag, and a street-scene filter do not
+`unknown` for empty components. An ambiguous city keeps a `place:` key, so the bridge adds a
+separate row for it instead of merging it into a city it may not be. Supply an admin1 code
+(`Santa Fe,US,,NM`) or a GeoNames ID to merge it with the existing row. Search relevance, an uploader geotag, and a street-scene filter do not
 verify a video's city. `verified_city_id` stays blank and `eligibility_status`
 stays `unverified` until an explicit review includes
 `location_verification_source` (for example `human:review-42`).
@@ -160,7 +161,7 @@ Use `thumbnails` for datasets. All videos are then judged on the same kind of ev
 
 Use `stream` for small sets where resolution matters. [yt-dlp documents](https://github.com/yt-dlp/yt-dlp/wiki/Extractors) a guest limit of about 300 videos per hour, after which YouTube refuses the session for a while. A long `auto` run therefore mixes both kinds of evidence. A refused session also affects PedX-Insight downloads from the same IP address.
 
-How the stream is read ([crawler/video_access.py](crawler/video_access.py)): yt-dlp selects an HLS format, and ffmpeg fetches only the segments around each timestamp. In December 2026 this worked without cookies or a PO token for all 4 available videos tested. The direct `https` formats stalled on mid-video seeks for the one video tested. They remain a fallback and are read through a localhost proxy that turns ffmpeg's open-ended range requests into bounded ones.
+How the stream is read ([crawler/video_access.py](crawler/video_access.py)): yt-dlp selects an HLS format, and ffmpeg fetches only the segments around each timestamp. In December 2026 this worked without cookies or a PO token for all 4 available videos tested. The direct `https` formats are the fallback. They are read through a localhost proxy that turns ffmpeg's open-ended range requests into bounded ones.
 
 If YouTube refuses the session, wait, or give yt-dlp one of the following:
 
@@ -326,6 +327,7 @@ crawler/
   video_quality_filter_yolo.py     # YOLO backend
   video_quality_filter_internvl3.py# InternVL3 backend (native Transformers)
   video_access.py                  # yt-dlp stream resolution + localhost range proxy for ffmpeg
+  youtube_api.py                   # YouTube Data API client (key sent as a header)
   gazetteer.py                     # offline GeoNames city / country lookup
   contracts.py                    # additive city identity and per-video evidence fields
   provenance.py                    # decisions.csv + manifest.json

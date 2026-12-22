@@ -33,6 +33,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.2
+      # Without ffmpeg the proxy seek test is skipped.
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       # Locked core + test extras only: no torch / ultralytics, and no network or API key.
       - run: uv sync --locked --extra dev
       - run: uv run --no-sync pytest -n auto

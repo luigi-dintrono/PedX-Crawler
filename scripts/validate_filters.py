@@ -80,13 +80,13 @@ def write_json(path, data, indent=None):
 
 def _youtube():
     from dotenv import load_dotenv
-    from googleapiclient.discovery import build
+    from youtube_api import build_youtube
 
     load_dotenv()
     key = os.environ.get('YOUTUBE_API_KEY')
     if not key:
         sys.exit('Error: set YOUTUBE_API_KEY (or put it in .env)')
-    return build('youtube', 'v3', developerKey=key)
+    return build_youtube(key)
 
 
 def _iso_seconds(duration):

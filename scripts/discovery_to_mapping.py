@@ -251,9 +251,11 @@ def load_provenance(entry):
         provenance = json.loads(entry.get('video_provenance') or '{}')
     except (TypeError, ValueError) as e:
         raise ValueError(f"Invalid video_provenance for city {entry.get('city')!r}") from e
-    if not isinstance(provenance, dict) or not all(isinstance(v, dict) for v in provenance.values()):
-        raise ValueError('video_provenance must contain objects keyed by video ID')
-    return provenance
+    if isinstance(provenance, dict):
+        provenance = {vid: evidence for vid, evidence in provenance.items() if evidence is not None}
+        if all(isinstance(evidence, dict) for evidence in provenance.values()):
+            return provenance
+    raise ValueError('video_provenance must contain objects keyed by video ID')
 
 
 def mapped_video_metadata(entry, vid):

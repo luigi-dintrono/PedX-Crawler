@@ -23,6 +23,7 @@ import os
 from typing import Any
 
 from filter_common import VisualFilter
+from PIL import Image
 
 # Fix tokenizers parallelism warning when the crawler spawns yt-dlp/ffmpeg subprocesses.
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
@@ -97,28 +98,32 @@ class VideoQualityFilterInternVL3(VisualFilter):
         return sorted({tokenizer.encode(v, add_special_tokens=False)[0] for v in variants})
 
     def score_frames(self, paths: list[str]) -> tuple[list[float], list[dict[str, Any]]]:
-        """Score all frames in one forward pass. They share one prompt and, coming from one
-        video, one size, so the sequences are equally long and need no padding."""
         torch = self.torch
-        conversations = [
-            [{'role': 'user', 'content': [{'type': 'image', 'path': path}, {'type': 'text', 'text': self.prompt}]}]
-            for path in paths
-        ]
-        inputs = self.processor.apply_chat_template(
-            conversations,
-            add_generation_prompt=True,
-            tokenize=True,
-            return_dict=True,
-            return_tensors='pt',
-        ).to(self.device, dtype=self.model_dtype)
-        with torch.inference_mode():
-            # Only the next-token distribution is used, so skip the logits of every other position.
-            logits = self.model(**inputs, logits_to_keep=1).logits[:, -1].float()
-        probs = torch.softmax(logits, dim=-1)
-        p_yes = probs[:, self.yes_ids].sum(dim=-1).tolist()
-        p_no = probs[:, self.no_ids].sum(dim=-1).tolist()
-        scores = [yes_score(yes, no) for yes, no in zip(p_yes, p_no, strict=True)]
-        details = [{'p_yes': round(yes, 4), 'p_no': round(no, 4)} for yes, no in zip(p_yes, p_no, strict=True)]
+        scores, details = [], []
+        # One frame at a time: batching the frames of a video saved 7 to 12% of the time and raised
+        # peak GPU memory from 2.6 to 5.7 GB on 720p frames (1B checkpoint).
+        for path in paths:
+            with Image.open(path) as frame:
+                image = frame.convert('RGB')
+            messages = [
+                {'role': 'user', 'content': [{'type': 'image', 'image': image}, {'type': 'text', 'text': self.prompt}]}
+            ]
+            inputs = self.processor.apply_chat_template(
+                messages,
+                add_generation_prompt=True,
+                tokenize=True,
+                return_dict=True,
+                return_tensors='pt',
+                # Resizing and tiling on the CPU took 4 to 5 times as long as the model itself.
+                processor_kwargs={'device': self.device},
+            ).to(self.device, dtype=self.model_dtype)
+            with torch.inference_mode():
+                logits = self.model(**inputs, logits_to_keep=1).logits[0, -1].float()
+            probs = torch.softmax(logits, dim=-1)
+            p_yes = float(probs[self.yes_ids].sum())
+            p_no = float(probs[self.no_ids].sum())
+            scores.append(yes_score(p_yes, p_no))
+            details.append({'p_yes': round(p_yes, 4), 'p_no': round(p_no, 4)})
         return scores, details
 
 

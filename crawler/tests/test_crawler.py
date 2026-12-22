@@ -1,11 +1,13 @@
 """Tests for pedx-crawler.py: pure helpers, the search loop, sampling, dedup, CSV I/O."""
 
 import csv
+import errno
 import json
 from pathlib import Path
 
 import httplib2
 import pytest
+import youtube_api
 from conftest import FakeYouTube, make_details, make_search_item, read_rows
 
 TERM = "London driving 4K"
@@ -88,6 +90,20 @@ def test_load_cities_quoted_names(pedx, tmp_path):
     first, second = pedx.load_cities(str(f))
     assert (first.name, first.country_code) == ('Washington, D.C.', 'US')
     assert (second.local_name, second.admin1_code, second.geonameid) == ('Москва', '48', 524901)
+
+
+def test_load_cities_stops_on_an_unbalanced_quote(pedx, tmp_path, capsys):
+    f = tmp_path / 'cities.txt'
+    f.write_text('"Foo,US\nParis,FR\nBerlin,DE\n', encoding='utf-8')  # used to become one garbled city
+    with pytest.raises(SystemExit):
+        pedx.load_cities(str(f))
+    assert '"Foo,US' in capsys.readouterr().out
+
+
+def test_load_cities_treats_unknown_as_no_country_code(pedx, tmp_path):
+    f = tmp_path / 'cities.txt'
+    f.write_text('Atlantis,UNKNOWN\n', encoding='utf-8')  # the crawler writes UNKNOWN itself
+    assert pedx.load_cities(str(f))[0].country_code is None
 
 
 def test_load_cities_rejects_a_line_without_a_name(pedx, tmp_path, capsys):
@@ -377,52 +393,73 @@ def test_circuit_breaker_resets_on_any_verdict(pedx):
 # --- API access: retries, key handling, failure modes --------------------------------
 
 
-def _client(pedx, monkeypatch, *responses):
+def _client(monkeypatch, *responses):
     """The real Google client on canned HTTP responses; returns (client, list of requests)."""
-    from googleapiclient.discovery import build
-
     requests = []
 
     class Transport:
         def request(self, uri, method, headers=None, **kwargs):
             requests.append((uri, headers))
-            status, body = responses[min(len(requests), len(responses)) - 1]
+            response = responses[min(len(requests), len(responses)) - 1]
+            if isinstance(response, Exception):
+                raise response
+            status, body = response
             return httplib2.Response({'status': status, 'content-type': 'application/json'}), json.dumps(body).encode()
 
     monkeypatch.setattr('googleapiclient.http.time.sleep', lambda *_: None, raising=False)
     monkeypatch.setattr('time.sleep', lambda *_: None)
-    monkeypatch.setattr(pedx, 'build', build)
-    monkeypatch.setattr(pedx, 'build_http', Transport)
-    return pedx.build_youtube('AIza-SECRET'), requests
+    monkeypatch.setattr(youtube_api, 'build_http', Transport)
+    return youtube_api.build_youtube('AIza-SECRET'), requests
 
 
 def _error_body(status, reason):
     return {'error': {'code': status, 'message': reason, 'errors': [{'reason': reason}]}}
 
 
-@pytest.mark.parametrize('status,reason', [(503, 'backendError'), (429, 'tooManyRequests'), (403, 'rateLimitExceeded')])
-def test_transient_api_errors_are_retried(pedx, monkeypatch, status, reason):
-    fail = (status, _error_body(status, reason))
-    client, requests = _client(pedx, monkeypatch, fail, fail, (200, {'items': [make_search_item('v1')]}))
+@pytest.mark.parametrize(
+    'fail',
+    [
+        (503, _error_body(503, 'backendError')),
+        (429, _error_body(429, 'tooManyRequests')),
+        (403, _error_body(403, 'rateLimitExceeded')),
+        OSError(errno.EHOSTUNREACH, 'No route to host'),
+        OSError(errno.ENETUNREACH, 'Network is unreachable'),
+    ],
+)
+def test_transient_api_errors_are_retried(pedx, monkeypatch, fail):
+    client, requests = _client(monkeypatch, fail, fail, (200, {'items': [make_search_item('v1')]}))
     d = pedx.YouTubeDiscovery(youtube=client)
     assert [c.video_id for c in d._fetch_page(_stream(pedx), '2020-01-01T00:00:00Z', None, None)] == ['v1']
     assert len(requests) == 3 and not d.had_errors
 
 
 def test_api_key_never_appears_in_urls_or_errors(pedx, monkeypatch, capsys):
-    client, requests = _client(pedx, monkeypatch, (400, _error_body(400, 'invalidRegionCode')))
+    client, requests = _client(monkeypatch, (400, _error_body(400, 'invalidRegionCode')))
     _search(pedx.YouTubeDiscovery(youtube=client), pedx)
     uri, headers = requests[0]
     assert headers['X-Goog-Api-Key'] == 'AIza-SECRET'
     assert 'SECRET' not in uri and 'SECRET' not in capsys.readouterr().out
 
 
-@pytest.mark.parametrize('status,reason', [(403, 'accessNotConfigured'), (400, 'API key not valid. Please pass one.')])
+@pytest.mark.parametrize(
+    'status,reason',
+    [
+        (403, 'accessNotConfigured'),
+        (400, 'API key not valid. Please pass one.'),
+        (400, 'API key expired. Please renew the API key.'),
+    ],
+)
 def test_rejected_api_key_stops_instead_of_failing_on_every_stream(pedx, monkeypatch, status, reason):
-    client, requests = _client(pedx, monkeypatch, (status, _error_body(status, reason)))
+    client, requests = _client(monkeypatch, (status, _error_body(status, reason)))
     with pytest.raises(pedx.HttpError):
         _search(pedx.YouTubeDiscovery(youtube=client), pedx, streams=[_stream(pedx, q) for q in 'abc'])
     assert len(requests) == 1
+
+
+def test_rate_limit_reported_only_in_the_details_does_not_stop_the_run(pedx):
+    body = {'error': {'code': 403, 'message': 'Slow down', 'details': [{'reason': 'RATE_LIMIT_EXCEEDED'}]}}
+    error = pedx.HttpError(httplib2.Response({'status': 403}), json.dumps(body).encode())
+    assert not pedx.stops_the_run(error)
 
 
 def test_failed_detail_lookup_marks_the_run_as_incomplete(pedx):

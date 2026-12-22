@@ -326,6 +326,11 @@ _REFUSED_RE = re.compile(
 )
 
 
+# ffmpeg's wording for a refused playlist and a refused segment.
+_HTTP_REFUSED_RE = re.compile(r'(?:HTTP error|Server returned) 40[13]\b')
+MEDIA_REFUSED = 'the media server refused the request'
+
+
 def last_line(error) -> str:
     """Last line of an error message, or the exception type when it has none."""
     lines = str(error).strip().splitlines()
@@ -383,7 +388,8 @@ class FrameSampler:
         return [round(min(last, (i + 0.5) * duration / self.n_frames), 1) for i in range(self.n_frames)]
 
     def _ffmpeg_command(self, source_url: str, t: float, frame_path: Path, headers: dict[str, str]) -> list[str]:
-        cmd = ['ffmpeg', '-nostdin', '-loglevel', 'error', '-y']
+        # A refused HLS segment is only named at warning level; the error itself says 'Invalid data'.
+        cmd = ['ffmpeg', '-nostdin', '-loglevel', 'warning', '-y']
         if headers:
             cmd += ['-headers', ''.join(f'{key}: {value}\r\n' for key, value in headers.items())]
         return [*cmd, '-ss', str(t), '-i', source_url, '-frames:v', '1', '-q:v', '2', str(frame_path)]
@@ -403,6 +409,8 @@ class FrameSampler:
             return f"ffmpeg timed out at {t}s"
         if r.returncode == 0 and frame_path.exists():
             return Frame(str(frame_path), t)
+        if _HTTP_REFUSED_RE.search(r.stderr or ''):
+            return MEDIA_REFUSED
         return last_line(r.stderr) if (r.stderr or '').strip() else f"ffmpeg exit {r.returncode}"
 
     def _grab_all(self, video_id: str, source_url: str, times: list[float], headers=None) -> list[Frame | str]:
@@ -427,7 +435,7 @@ class FrameSampler:
         try:
             if stream.is_hls:
                 results = self._grab_all(video_id, stream.url, times, stream.headers)
-                if any(isinstance(r, str) and '403' in r for r in results):
+                if MEDIA_REFUSED in results:
                     refused = 403
             else:
                 with ChunkedRangeProxy(stream) as proxy:

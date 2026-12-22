@@ -312,7 +312,7 @@ def test_accepted_rows_survive_mid_city_abort(pedx, monkeypatch, tmp_path, stop)
                 return FilterResult(False, 'visual', 'network unavailable', error=True)
             return FilterResult(True, 'visual', 'street frame', score=1.0)
 
-    monkeypatch.setattr(pedx, 'build', lambda *a, **k: fake)
+    monkeypatch.setattr(pedx, 'build_youtube', lambda api_key: fake)
     monkeypatch.setattr(pedx, 'create_quality_filter', lambda *a, **k: Visual())
     monkeypatch.setattr(pedx, 'environment_info', lambda *a: {})
     cities = tmp_path / 'cities.txt'

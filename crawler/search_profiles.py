@@ -267,7 +267,8 @@ def resolve_languages(spec: str, profile: SearchProfile, country_languages: Sequ
     spec 'auto': the country's primary language (when the profile has templates for it),
                  then English. Without a known country: English only.
     spec 'none': English templates and no relevanceLanguage parameter (legacy behaviour).
-    otherwise:   comma-separated codes, e.g. 'ja,en'. Codes without templates are dropped.
+    otherwise:   comma-separated codes, e.g. 'ja,en'. Blank entries and codes
+                 without templates are dropped (the crawler's CLI rejects the latter).
     """
     spec = (spec or 'auto').strip()
     if spec == 'none':

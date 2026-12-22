@@ -464,3 +464,9 @@ def test_append_still_works_for_a_city_with_hundreds_of_videos(bridge, monkeypat
     write_discovery_csv(disc, [discovery_row('new00000001')])
     _, mapping = _run(bridge, monkeypatch, tmp_path, disc, append=True)
     assert len(bridge.load_provenance(mapping[0])) == len(bridge.parse_bracketed(mapping[0]['videos'])) == 401
+
+
+def test_null_provenance_entries_are_ignored(bridge):
+    assert bridge.load_provenance({'video_provenance': '{"a": null, "b": {"score": "1"}}'}) == {'b': {'score': '1'}}
+    with pytest.raises(ValueError, match='must contain objects'):
+        bridge.load_provenance({'video_provenance': '{"a": 3}'})
