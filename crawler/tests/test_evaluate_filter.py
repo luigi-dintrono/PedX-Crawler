@@ -6,7 +6,7 @@ import pytest
 
 pytest.importorskip('scipy')
 pytest.importorskip('numpy')
-from conftest import REPO_ROOT, _load_path
+from conftest import REPO_ROOT, _load_path, read_rows
 
 
 @pytest.fixture
@@ -105,7 +105,7 @@ def test_sample_command_is_stratified_and_shuffled(ev, tmp_path):
         w.writerows(_decisions(n_accept=30, n_meta=5, n_visual=12).values())
     out = tmp_path / 'labels.csv'
     ev.main(['sample', '--decisions', str(path), '--per-stratum', '10', '--out', str(out)])
-    rows = list(csv.DictReader(open(out, encoding='utf-8')))
+    rows = read_rows(out)
     counts = {h: sum(r['stratum'] == h for r in rows) for h in ev.STRATA}
     assert counts == {'accept': 10, 'reject:metadata': 5, 'reject:visual': 10}
     assert all(r['label'] == '' for r in rows)

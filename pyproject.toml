@@ -68,7 +68,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"crawler/tests/*" = ["C408", "RUF012", "SIM115"]
+"crawler/tests/*" = ["C408", "RUF012"]
 
 [tool.ruff.format]
 quote-style = "preserve"

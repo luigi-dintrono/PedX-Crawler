@@ -12,7 +12,7 @@ INSIGHT ?= ../PedX-Insight
 
 .PHONY: help install install-yolo install-internvl3 install-eval install-dev install-locked lint setup \
         run run-verbose dry-run run-yolo run-internvl3 smoke test test-unit \
-        bridge label-sample evaluate clean clean-temp ci-run
+        bridge label-sample evaluate clean clean-runs clean-temp ci-run
 
 help:
 	@echo "PedX Crawler - available targets:"
@@ -33,7 +33,8 @@ help:
 	@echo "  bridge             - convert discovery.csv into PedX-Insight's mapping CSVs"
 	@echo "  label-sample       - draw a stratified sample of a run's decisions to hand-label"
 	@echo "  evaluate           - precision / recall from labelled decisions"
-	@echo "  clean              - delete run provenance (data/outputs/runs) and temp frames"
+	@echo "  clean              - delete temp frames"
+	@echo "  clean-runs         - delete run records (manifest.json, decisions.csv)"
 	@echo ""
 	@echo "Override variables, e.g.  make run CITIES=data/cities_batch.txt PYTHON=py"
 
@@ -109,10 +110,14 @@ label-sample:
 evaluate:
 	$(PYTHON) scripts/evaluate_filter.py evaluate --decisions $(DECISIONS) --labels $(LABELS)
 
-# Deletes only regenerable run records and scratch frames. The committed reference CSVs
-# in data/outputs/ are NOT touched (use git for those).
+# Deletes scratch frames only.
 clean:
-	rm -rf data/outputs/runs tmp crawler/tmp
+	rm -rf tmp crawler/tmp
+
+# Deletes run records. decisions.csv is the audit trail of a crawl and costs API quota to
+# recreate, so this is a separate target.
+clean-runs:
+	rm -rf data/outputs/runs
 
 clean-temp:
 	rm -rf tmp/* crawler/tmp/*

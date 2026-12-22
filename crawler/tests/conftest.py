@@ -5,6 +5,7 @@ modules are loaded via importlib and the ML packages are stubbed, so the suite n
 core and `dev` dependencies, no model weights and no network.
 """
 
+import csv
 import importlib.util
 import json
 import sys
@@ -268,10 +269,13 @@ DISCOVERY_FIELDS = [
 ]
 
 
+def read_rows(path):
+    with open(path, newline='', encoding='utf-8-sig') as f:
+        return list(csv.DictReader(f))
+
+
 def write_discovery_csv(path, rows, fields=None):
     """Write a discovery CSV (current schema by default) for the bridge tests."""
-    import csv
-
     fields = fields or DISCOVERY_FIELDS
     with open(path, 'w', newline='', encoding='utf-8') as f:
         writer = csv.DictWriter(f, fieldnames=fields, extrasaction='ignore')

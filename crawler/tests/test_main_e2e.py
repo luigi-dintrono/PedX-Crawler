@@ -2,13 +2,13 @@
 covering country/language resolution, YouTube search filters, enrichment, provenance
 (decisions.csv + manifest.json), always-save, --append dedup and fail-closed filters."""
 
-import csv
 import json
 import sys
 import types
+from pathlib import Path
 
 import pytest
-from conftest import FakeYouTube, http_error, make_details, make_search_item
+from conftest import FakeYouTube, http_error, make_details, make_search_item, read_rows
 
 TERM = "London driving 4K"  # dashcam profile, English (GB's primary language)
 
@@ -17,11 +17,6 @@ def _run_main(pedx, monkeypatch, fake, argv):
     monkeypatch.setattr(pedx, 'build', lambda *a, **k: fake)
     monkeypatch.setattr(pedx.sys, 'argv', argv)
     pedx.main()
-
-
-def _read(path):
-    with open(path, newline='', encoding='utf-8') as f:
-        return list(csv.DictReader(f))
 
 
 def _cities(tmp_path, text="London,GB\n"):
@@ -56,7 +51,7 @@ def test_main_end_to_end(pedx, tmp_path, monkeypatch):
         ],
     )
 
-    rows = _read(out)
+    rows = read_rows(out)
     assert [r['id'] for r in rows] == ['v1', 'v2']
     assert rows[0]['country_code'] == 'GB' and rows[0]['country_code_source'] == 'cities_file'
     assert rows[0]['latitude'] == '51.5'  # enrichment column populated
@@ -73,7 +68,7 @@ def test_main_end_to_end(pedx, tmp_path, monkeypatch):
     assert manifest['parameters']['profile'] == 'dashcam'
     assert manifest['cities'][0]['kept'] == 2
     assert manifest['quota_used'] >= 200
-    decisions = _read(run_dirs[0] / 'decisions.csv')
+    decisions = read_rows(run_dirs[0] / 'decisions.csv')
     assert [d['decision'] for d in decisions] == ['accept', 'accept']
     assert rows[0]['run_id'] == manifest['run_id']
 
@@ -100,9 +95,9 @@ def test_main_append_is_idempotent(pedx, tmp_path, monkeypatch):
     _run_main(pedx, monkeypatch, FakeYouTube(table, details), argv)
     _run_main(pedx, monkeypatch, FakeYouTube(table, details), argv)  # second run: all excluded
 
-    rows = _read(out)
+    rows = read_rows(out)
     assert [r['id'] for r in rows] == ['v1', 'v2']  # no duplicates from the second run
-    assert open(out, encoding='utf-8').read().count('id,name,city') == 1  # header once
+    assert Path(out).read_text(encoding='utf-8').count('id,name,city') == 1  # header once
 
 
 def test_dry_run_spends_nothing(pedx, tmp_path, monkeypatch, capsys):
@@ -174,7 +169,7 @@ def test_append_to_incompatible_file_still_excludes_its_videos(pedx, tmp_path, m
     fake = FakeYouTube(table, {v: make_details(v) for v in ['v1', 'v2']})
     argv = ['prog', '--api-key', 'x', '--cities-file', str(_cities(tmp_path)), '--output', str(out), '--append']
     _run_main(pedx, monkeypatch, fake, argv)
-    assert [r['id'] for r in _read(tmp_path / 'out_1.csv')] == ['v2']
+    assert [r['id'] for r in read_rows(tmp_path / 'out_1.csv')] == ['v2']
 
 
 def test_rejected_key_aborts_after_the_first_city(pedx, tmp_path, monkeypatch, capsys):

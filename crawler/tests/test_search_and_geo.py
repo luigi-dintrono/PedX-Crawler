@@ -7,6 +7,7 @@ import gazetteer as gz_mod
 import provenance
 import pytest
 import search_profiles as sp
+from conftest import read_rows
 
 # --- search profiles ---------------------------------------------------------------
 
@@ -169,7 +170,7 @@ def test_decision_log_appends_with_single_header(tmp_path):
     log = provenance.DecisionLog(str(path))
     log.write({'video_id': 'b', 'decision': 'reject'})
     log.close()
-    rows = list(csv.DictReader(open(path, encoding='utf-8')))
+    rows = read_rows(path)
     assert [r['video_id'] for r in rows] == ['a', 'b']
     assert json.loads(rows[0]['frame_scores']) == [1.0, 0.0]
     assert rows[0]['timestamp_utc'].endswith('Z')

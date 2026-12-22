@@ -1,5 +1,7 @@
 """Tests for the thumbnail frame source, the auto fallback and letterbox-aware brightness."""
 
+from pathlib import Path
+
 import filter_common as fc
 import pytest
 from PIL import Image
@@ -33,7 +35,7 @@ def test_thumbnail_sampler_fetches_three_public_frames(tmp_path):
     frames = s.sample('abcDEF_-123', 'https://youtu.be/x', 900)
     assert session.urls == [f'https://i.ytimg.com/vi/abcDEF_-123/{n}.jpg' for n in ('mq1', 'mq2', 'mq3')]
     assert [f.timestamp for f in frames] == [None, None, None]  # positions are unknown, not invented
-    assert all(open(f.path, 'rb').read() == b'jpg' for f in frames)
+    assert all(Path(f.path).read_bytes() == b'jpg' for f in frames)
     s.cleanup('abcDEF_-123')
     assert list(tmp_path.iterdir()) == []
 

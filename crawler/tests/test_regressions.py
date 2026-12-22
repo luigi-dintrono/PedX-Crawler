@@ -1,9 +1,10 @@
 """Regression tests for issues found in adversarial review of the QoL rewrite."""
 
 import csv
+from pathlib import Path
 
 import pytest
-from conftest import FakeYouTube, http_error, make_details, make_search_item
+from conftest import FakeYouTube, http_error, make_details, make_search_item, read_rows
 
 TERM = "London driving 4K"
 
@@ -91,7 +92,7 @@ def test_append_incompatible_header_falls_back(pedx, tmp_path):
     with open(path, newline='', encoding='utf-8') as f:
         rows = list(csv.DictReader(f))
     assert rows[0]['id'] == 'v1' and 'duration_seconds' in rows[0]
-    assert len(open(out, encoding='utf-8').read().splitlines()) == 2  # original untouched
+    assert len(Path(out).read_text(encoding='utf-8').splitlines()) == 2  # original untouched
 
 
 @pytest.mark.parametrize("n_cols", [11, 13])
@@ -119,7 +120,7 @@ def test_append_upgrades_prefix_schema_in_place(pedx, tmp_path, n_cols):
         assert next(reader) == pedx.CSV_FIELDNAMES  # full header
         widths = {len(r) for r in reader}
     assert widths == {len(pedx.CSV_FIELDNAMES)}  # no ragged rows
-    rows = _read_rows(out)
+    rows = read_rows(out)
     assert [r['id'] for r in rows] == ['old1', 'v1']
     # migrated row keeps its old values and gets '' for the new columns
     assert all(rows[0][k] == legacy[k] for k in old_fields)
@@ -137,21 +138,16 @@ def test_upgrade_then_append_is_idempotent(pedx, tmp_path):
         w.writerow(dict.fromkeys(old_fields, '') | {'id': 'old1'})
     pedx.save_to_csv([_row('v1')], out, append=True)
     pedx.save_to_csv([_row('v2')], out, append=True)
-    content = open(out, encoding='utf-8').read()
+    content = Path(out).read_text(encoding='utf-8')
     assert content.count('id,name,city') == 1
-    assert [r['id'] for r in _read_rows(out)] == ['old1', 'v1', 'v2']
-
-
-def _read_rows(path):
-    with open(path, newline='', encoding='utf-8-sig') as f:
-        return list(csv.DictReader(f))
+    assert [r['id'] for r in read_rows(out)] == ['old1', 'v1', 'v2']
 
 
 def test_append_empty_file_writes_header(pedx, tmp_path):
     out = str(tmp_path / "empty.csv")
-    open(out, 'w').close()  # pre-existing 0-byte file
+    Path(out).touch()  # pre-existing 0-byte file
     pedx.save_to_csv([_row('v1')], out, append=True)
-    content = open(out, encoding='utf-8').read()
+    content = Path(out).read_text(encoding='utf-8')
     assert content.startswith('id,name,city')  # header written despite file existing
     assert 'v1' in content
 

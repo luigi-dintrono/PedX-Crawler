@@ -8,7 +8,7 @@ the properties that matter most are (a) the naming convention run.py depends on 
 import csv
 
 import pytest
-from conftest import DISCOVERY_FIELDS, discovery_row, write_discovery_csv
+from conftest import DISCOVERY_FIELDS, discovery_row, read_rows, write_discovery_csv
 
 
 def _run(bridge, monkeypatch, tmp_path, discovery, append=False, one_each='oe.csv', mapping='map.csv'):
@@ -25,12 +25,7 @@ def _run(bridge, monkeypatch, tmp_path, discovery, append=False, one_each='oe.cs
         argv.append('--append')
     monkeypatch.setattr(bridge.sys, 'argv', argv)
     bridge.main()
-    return _read(tmp_path / one_each), _read(tmp_path / mapping)
-
-
-def _read(path):
-    with open(path, newline='', encoding='utf-8-sig') as f:
-        return list(csv.DictReader(f))
+    return read_rows(tmp_path / one_each), read_rows(tmp_path / mapping)
 
 
 # --- pure helpers ------------------------------------------------------------
@@ -180,7 +175,7 @@ def test_mapping_list_shapes(bridge, monkeypatch, tmp_path):
         ],
     )
     # Channel IDs (not display names) go into the list, parsed from channel_url.
-    rows = list(csv.DictReader(open(disc, encoding='utf-8')))
+    rows = read_rows(disc)
     rows[0]['channel_url'] = 'https://www.youtube.com/channel/UCBcVQr-07MH-p9e2kRTdB3A'
     write_discovery_csv(disc, rows)
     _, mp = _run(bridge, monkeypatch, tmp_path, disc)
@@ -284,7 +279,7 @@ def test_append_preserves_untouched_rows_and_nested_lists_verbatim(bridge, monke
         w = csv.DictWriter(f, fieldnames=bridge.MAPPING_HEADER)
         w.writeheader()
         w.writerow(keep)
-    before = _read(mapping)[0]
+    before = read_rows(mapping)[0]
 
     disc = tmp_path / 'disc.csv'
     write_discovery_csv(disc, [discovery_row('newvid', 'Ulm', 'DE')])

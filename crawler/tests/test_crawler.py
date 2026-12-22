@@ -2,10 +2,11 @@
 
 import csv
 import json
+from pathlib import Path
 
 import httplib2
 import pytest
-from conftest import FakeYouTube, make_details, make_search_item
+from conftest import FakeYouTube, make_details, make_search_item, read_rows
 
 TERM = "London driving 4K"
 
@@ -284,7 +285,7 @@ def test_metadata_filter_rejects_and_logs(pedx, tmp_path):
     log.close()
     assert [r['id'] for r in res] == ['ok']
     assert d.last_stats['rejected_metadata'] == 3
-    rows = list(csv.DictReader(open(tmp_path / 'decisions.csv', encoding='utf-8')))
+    rows = read_rows(tmp_path / 'decisions.csv')
     assert [(r['video_id'], r['decision'], r['stage']) for r in rows] == [
         ('ok', 'accept', 'metadata'),
         ('short', 'reject', 'metadata'),
@@ -352,7 +353,7 @@ def test_circuit_breaker_aborts_when_visual_checks_keep_failing(pedx, tmp_path):
     with pytest.raises(pedx.VisualFilterBroken):
         _search(d, pedx)
     log.close()
-    rows = list(csv.DictReader(open(tmp_path / 'd.csv', encoding='utf-8')))
+    rows = read_rows(tmp_path / 'd.csv')
     assert len(rows) == 3 and all(r['decision'] == 'error' for r in rows)  # stopped at the 3rd
 
 
@@ -502,5 +503,5 @@ def test_load_seen_ids(pedx, tmp_path):
 
 def test_get_unique_filename(pedx, tmp_path):
     out = str(tmp_path / "d.csv")
-    open(out, 'w').close()
+    Path(out).touch()
     assert pedx.get_unique_filename(out) == str(tmp_path / "d_1.csv")
