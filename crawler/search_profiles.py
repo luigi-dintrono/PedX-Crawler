@@ -14,26 +14,26 @@ LOCALIZED_TERMS freely - every query actually sent is recorded in the run's deci
 log, so changes stay auditable.
 """
 
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 VALID_DURATIONS = ('any', 'short', 'medium', 'long')  # YouTube search.list videoDuration
-VALID_DEFINITIONS = ('any', 'high', 'standard')        # YouTube search.list videoDefinition
+VALID_DEFINITIONS = ('any', 'high', 'standard')  # YouTube search.list videoDefinition
 
 
 @dataclass(frozen=True)
 class SearchProfile:
     name: str
     description: str
-    terms: Dict[str, Tuple[str, ...]]      # relevance language -> query templates ({city})
-    title_keywords: Tuple[str, ...]        # for the optional --require-title-keywords gate
-    video_durations: Tuple[str, ...]       # default videoDuration filters (one stream each)
-    definition: str                        # default videoDefinition filter
-    min_duration: int                      # metadata stage, seconds
-    max_duration: Optional[int]            # metadata stage, seconds (None = no limit)
-    negative_keywords: Tuple[str, ...] = ()  # profile-specific additions to the blocklist
+    terms: dict[str, tuple[str, ...]]  # relevance language -> query templates ({city})
+    title_keywords: tuple[str, ...]  # for the optional --require-title-keywords gate
+    video_durations: tuple[str, ...]  # default videoDuration filters (one stream each)
+    definition: str  # default videoDefinition filter
+    min_duration: int  # metadata stage, seconds
+    max_duration: int | None  # metadata stage, seconds (None = no limit)
+    negative_keywords: tuple[str, ...] = ()  # profile-specific additions to the blocklist
 
-    def templates(self, language: Optional[str]) -> Tuple[str, ...]:
+    def templates(self, language: str | None) -> tuple[str, ...]:
         """Templates for a relevance language, falling back to its base language."""
         if language is None:
             return self.terms['en']
@@ -46,8 +46,7 @@ DASHCAM = SearchProfile(
     name='dashcam',
     description='In-vehicle driving footage (matches the curated PedX-Insight dataset)',
     terms={
-        'en': ('{city} driving 4K', 'driving in {city}', '{city} dashcam', '{city} drive',
-               '{city} driving tour'),
+        'en': ('{city} driving 4K', 'driving in {city}', '{city} dashcam', '{city} drive', '{city} driving tour'),
         'es': ('manejando en {city}', 'conduciendo por {city}'),
         'pt': ('dirigindo em {city}', '{city} de carro'),
         'fr': ('{city} en voiture', 'conduite à {city}'),
@@ -75,13 +74,53 @@ DASHCAM = SearchProfile(
         'ms': ('memandu di {city}',),
     },
     title_keywords=(
-        'driving', 'drive', 'dashcam', 'dash cam', 'road trip', 'roadtrip', 'car ride',
-        'manejando', 'conduciendo', 'dirigindo', 'de carro', 'en voiture', 'conduite',
-        'autofahrt', 'fahrt', 'in auto', 'guidando', 'rijden', 'autorit', 'körning', 'bilfärd',
-        'jazda', 'jízda', 'autózás', 'mașina', 'οδήγηση', 'arabayla', 'araç kamerası',
-        'на машине', 'видеорегистратор', 'поездка', 'на машині', 'قيادة', 'رانندگی',
-        '車載', 'ドライブ', '드라이브', '블랙박스', '开车', '開車', '行车', '行車',
-        'ขับรถ', 'lái xe', 'berkendara', 'naik mobil', 'memandu',
+        'driving',
+        'drive',
+        'dashcam',
+        'dash cam',
+        'road trip',
+        'roadtrip',
+        'car ride',
+        'manejando',
+        'conduciendo',
+        'dirigindo',
+        'de carro',
+        'en voiture',
+        'conduite',
+        'autofahrt',
+        'fahrt',
+        'in auto',
+        'guidando',
+        'rijden',
+        'autorit',
+        'körning',
+        'bilfärd',
+        'jazda',
+        'jízda',
+        'autózás',
+        'mașina',
+        'οδήγηση',
+        'arabayla',
+        'araç kamerası',
+        'на машине',
+        'видеорегистратор',
+        'поездка',
+        'на машині',
+        'قيادة',
+        'رانندگی',
+        '車載',
+        'ドライブ',
+        '드라이브',
+        '블랙박스',
+        '开车',
+        '開車',
+        '行车',
+        '行車',
+        'ขับรถ',
+        'lái xe',
+        'berkendara',
+        'naik mobil',
+        'memandu',
     ),
     video_durations=('medium', 'long'),
     definition='high',
@@ -113,9 +152,30 @@ WALKING = SearchProfile(
         'id': ('jalan kaki di {city}',),
     },
     title_keywords=(
-        'walk', 'walking', 'caminando', 'caminhando', 'à pied', 'balade', 'spaziergang',
-        'zu fuß', 'passeggiata', 'a piedi', 'wandelen', 'прогулка', 'пешком', '散歩', '街歩き',
-        '산책', '걷기', '漫步', '步行', 'yürüyüş', 'مشي', 'เดินเล่น', 'đi bộ', 'jalan kaki',
+        'walk',
+        'walking',
+        'caminando',
+        'caminhando',
+        'à pied',
+        'balade',
+        'spaziergang',
+        'zu fuß',
+        'passeggiata',
+        'a piedi',
+        'wandelen',
+        'прогулка',
+        'пешком',
+        '散歩',
+        '街歩き',
+        '산책',
+        '걷기',
+        '漫步',
+        '步行',
+        'yürüyüş',
+        'مشي',
+        'เดินเล่น',
+        'đi bộ',
+        'jalan kaki',
     ),
     video_durations=('medium', 'long'),
     definition='high',
@@ -130,9 +190,13 @@ CROSSING = SearchProfile(
     name='crossing',
     description='Short static clips of street crossings (original crawler behaviour)',
     terms={
-        'en': ('{city} street crossing pedestrian', '{city} crosswalk pedestrian',
-               '{city} traffic light pedestrian', '{city} walking street crossing',
-               '{city} pedestrian crossing street'),
+        'en': (
+            '{city} street crossing pedestrian',
+            '{city} crosswalk pedestrian',
+            '{city} traffic light pedestrian',
+            '{city} walking street crossing',
+            '{city} pedestrian crossing street',
+        ),
         'ja': ('{city} 横断歩道',),
         'de': ('{city} Zebrastreifen', '{city} Fußgängerüberweg'),
         'fr': ('{city} passage piéton',),
@@ -149,11 +213,27 @@ CROSSING = SearchProfile(
         'sv': ('{city} övergångsställe',),
     },
     title_keywords=(
-        'crosswalk', 'zebra crossing', 'pedestrian crossing', 'street crossing', 'jaywalking',
-        'intersection', '横断歩道', 'zebrastreifen', 'fußgängerüberweg', 'passage piéton',
-        'paso de peatones', 'faixa de pedestres', 'strisce pedonali', 'zebrapad',
-        'пешеходный переход', '횡단보도', '斑马线', '斑馬線', 'yaya geçidi',
-        'przejście dla pieszych', 'övergångsställe',
+        'crosswalk',
+        'zebra crossing',
+        'pedestrian crossing',
+        'street crossing',
+        'jaywalking',
+        'intersection',
+        '横断歩道',
+        'zebrastreifen',
+        'fußgängerüberweg',
+        'passage piéton',
+        'paso de peatones',
+        'faixa de pedestres',
+        'strisce pedonali',
+        'zebrapad',
+        'пешеходный переход',
+        '횡단보도',
+        '斑马线',
+        '斑馬線',
+        'yaya geçidi',
+        'przejście dla pieszych',
+        'övergångsställe',
     ),
     video_durations=('any',),
     definition='any',
@@ -161,16 +241,17 @@ CROSSING = SearchProfile(
     max_duration=20 * 60,
 )
 
-PROFILES: Dict[str, SearchProfile] = {p.name: p for p in (DASHCAM, WALKING, CROSSING)}
+PROFILES: dict[str, SearchProfile] = {p.name: p for p in (DASHCAM, WALKING, CROSSING)}
 
 
 @dataclass
 class SearchStream:
     """One paginated search.list query: a query string + language + duration filter."""
+
     query: str
-    language: Optional[str]
+    language: str | None
     duration: str
-    page_token: Optional[str] = None
+    page_token: str | None = None
     pages: int = 0
     items_seen: int = 0  # results returned so far -> 1-based search rank of the next item
     exhausted: bool = False
@@ -180,8 +261,7 @@ class SearchStream:
         return f"'{self.query}' [lang={self.language or '-'}, duration={self.duration}]"
 
 
-def resolve_languages(spec: str, profile: SearchProfile,
-                      country_languages: Sequence[str] = ()) -> List[Optional[str]]:
+def resolve_languages(spec: str, profile: SearchProfile, country_languages: Sequence[str] = ()) -> list[str | None]:
     """Relevance languages to search in.
 
     spec 'auto': the country's primary language (when the profile has templates for it),
@@ -196,16 +276,21 @@ def resolve_languages(spec: str, profile: SearchProfile,
         wanted = list(country_languages[:1]) + ['en']
     else:
         wanted = [c.strip() for c in spec.split(',') if c.strip()]
-    languages: List[Optional[str]] = []
+    languages: list[str | None] = []
     for code in wanted:
         if code and profile.templates(code) and code not in languages:
             languages.append(code)
     return languages or ['en']
 
 
-def build_streams(profile: SearchProfile, city: str, languages: Iterable[Optional[str]],
-                  durations: Iterable[str], all_terms: bool = False,
-                  local_name: Optional[str] = None) -> List[SearchStream]:
+def build_streams(
+    profile: SearchProfile,
+    city: str,
+    languages: Iterable[str | None],
+    durations: Iterable[str],
+    all_terms: bool = False,
+    local_name: str | None = None,
+) -> list[SearchStream]:
     """All (query, language, duration) streams for one city, in priority order.
 
     Ordered by term rank, then language, then duration, so with --sampling greedy the
@@ -214,10 +299,9 @@ def build_streams(profile: SearchProfile, city: str, languages: Iterable[Optiona
     """
     languages = list(languages)
     durations = list(durations)
-    per_language = {lang: profile.templates(lang) if all_terms else profile.templates(lang)[:1]
-                    for lang in languages}
+    per_language = {lang: profile.templates(lang) if all_terms else profile.templates(lang)[:1] for lang in languages}
     depth = max((len(t) for t in per_language.values()), default=0)
-    streams: List[SearchStream] = []
+    streams: list[SearchStream] = []
     seen = set()
     for rank in range(depth):
         for lang in languages:

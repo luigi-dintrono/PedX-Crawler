@@ -1,11 +1,12 @@
 """Tests for scripts/evaluate_filter.py (stratified precision/recall estimation)."""
+
 import csv
 
 import pytest
 
 pytest.importorskip('scipy')
 pytest.importorskip('numpy')
-from conftest import REPO_ROOT, _load_path  # noqa: E402
+from conftest import REPO_ROOT, _load_path
 
 
 @pytest.fixture
@@ -15,11 +16,12 @@ def ev():
 
 def _decisions(n_accept=100, n_meta=300, n_visual=100, n_error=7):
     rows = {}
+
     def add(prefix, n, decision, stage):
         for i in range(n):
             vid = f'{prefix}{i}'
-            rows[vid] = {'video_id': vid, 'decision': decision, 'stage': stage,
-                         'timestamp_utc': '2026-10-10T00:00:00Z'}
+            rows[vid] = {'video_id': vid, 'decision': decision, 'stage': stage, 'timestamp_utc': '2026-10-10T00:00:00Z'}
+
     add('a', n_accept, 'accept', 'visual')
     add('m', n_meta, 'reject', 'metadata')
     add('v', n_visual, 'reject', 'visual')
@@ -33,8 +35,8 @@ def _labels(prefix, n, usable):
 
 def test_stratified_estimates(ev):
     labels = _labels('a', 20, 18) + _labels('m', 20, 2) + _labels('v', 20, 4)
-    labels.append({'video_id': 'a99', 'label': ''})           # unlabelled -> ignored
-    labels.append({'video_id': 'ghost', 'label': '1'})        # not in decisions
+    labels.append({'video_id': 'a99', 'label': ''})  # unlabelled -> ignored
+    labels.append({'video_id': 'ghost', 'label': '1'})  # not in decisions
     r = ev.evaluate(_decisions(), labels, n_boot=500)
     assert r['population'] == {'accept': 100, 'reject:metadata': 300, 'reject:visual': 100}
     assert r['errors_excluded'] == 7 and r['labels_unmatched'] == 1
@@ -65,15 +67,17 @@ def test_repeated_labels_do_not_change_estimates_or_confidence(ev):
 
 def test_conflicting_repeated_labels_require_adjudication(ev):
     with pytest.raises(ValueError, match='Conflicting labels'):
-        ev.evaluate(_decisions(), [{'video_id': 'a0', 'label': '1'},
-                                    {'video_id': 'a0', 'label': '0'}], n_boot=50)
+        ev.evaluate(_decisions(), [{'video_id': 'a0', 'label': '1'}, {'video_id': 'a0', 'label': '0'}], n_boot=50)
 
 
-@pytest.mark.parametrize('stale', [
-    {'stratum': 'reject:visual'},
-    {'decision_run_id': 'old-run'},
-    {'decision_timestamp_utc': '2026-09-01T00:00:00Z'},
-])
+@pytest.mark.parametrize(
+    'stale',
+    [
+        {'stratum': 'reject:visual'},
+        {'decision_run_id': 'old-run'},
+        {'decision_timestamp_utc': '2026-09-01T00:00:00Z'},
+    ],
+)
 def test_old_decision_labels_cannot_be_regrouped_against_new_decisions(ev, stale):
     decisions = _decisions()
     decisions['a0']['run_id'] = 'current-run'
@@ -86,8 +90,9 @@ def test_bootstrap_iterations_must_be_positive(ev):
         ev.evaluate(_decisions(), _labels('a', 1, 1), n_boot=0)
 
 
-@pytest.mark.parametrize("raw,value", [('1', 1), ('Yes', 1), ('usable', 1), ('0', 0), ('n', 0),
-                                       ('', None), ('maybe', None)])
+@pytest.mark.parametrize(
+    "raw,value", [('1', 1), ('Yes', 1), ('usable', 1), ('0', 0), ('n', 0), ('', None), ('maybe', None)]
+)
 def test_parse_label(ev, raw, value):
     assert ev.parse_label(raw) == value
 

@@ -3,14 +3,14 @@
 The fake upstream behaves like googlevideo's android_vr URLs: only *bounded* range
 requests are served (206); open-ended / absent ranges and ranges ending past a limit get 403.
 """
+
 import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import filter_common as fc
 import pytest
 import requests
-
-import filter_common as fc
 import video_access as va
 
 DATA = bytes(i % 251 for i in range(300_000))
@@ -36,7 +36,7 @@ def _fake_upstream(limit=None):
             if limit is not None and end >= limit:
                 self.send_error(403)
                 return
-            body = DATA[start:end + 1]
+            body = DATA[start : end + 1]
             self.send_response(206)
             self.send_header('Content-Range', f'bytes {start}-{end}/{len(DATA)}')
             self.send_header('Content-Length', str(len(body)))
@@ -56,6 +56,7 @@ def upstream():
         server, seen = _fake_upstream(limit)
         servers.append(server)
         return va.Stream(url=f'http://127.0.0.1:{server.server_address[1]}/v'), seen
+
     yield make
     for server in servers:
         server.shutdown()
@@ -87,26 +88,26 @@ def test_proxy_serves_open_ended_ranges_with_bounded_upstream_requests(upstream,
 
 def test_proxy_records_upstream_refusal(upstream, monkeypatch):
     monkeypatch.setattr(va, 'CHUNK_BYTES', 50_000)
-    stream, _ = upstream(limit=120_000)         # nothing past byte ~120k is served
+    stream, _ = upstream(limit=120_000)  # nothing past byte ~120k is served
     with va.ChunkedRangeProxy(stream) as proxy:
         with requests.get(proxy.url, stream=True) as r:
             try:
                 body = b''.join(r.iter_content(65536))
             except requests.RequestException:
-                body = b''                      # truncated response is also acceptable
+                body = b''  # truncated response is also acceptable
         assert len(body) < len(DATA)
         assert proxy.upstream_status == 403
 
 
 def test_proxy_probe_refusal_raises(upstream):
     stream, _ = upstream(limit=0)
-    with pytest.raises(va.StreamRefused) as exc:
-        with va.ChunkedRangeProxy(stream):
-            pass
+    with pytest.raises(va.StreamRefused) as exc, va.ChunkedRangeProxy(stream):
+        pass
     assert exc.value.status == 403
 
 
 # --- FrameSampler.sample() ------------------------------------------------------------
+
 
 class _Proc:
     def __init__(self, rc=0, err=''):
@@ -122,6 +123,7 @@ def test_sample_extracts_one_frame_per_timestamp(tmp_path, upstream, monkeypatch
         with open(cmd[-1], 'wb') as f:
             f.write(b'jpg')
         return _Proc()
+
     monkeypatch.setattr(va, 'resolve_stream', lambda *a, **k: stream)
     monkeypatch.setattr(fc.subprocess, 'run', fake_ffmpeg)
     s = fc.FrameSampler(temp_dir=str(tmp_path), n_frames=3, js_runtime=None)
@@ -141,6 +143,7 @@ def test_sample_access_denied_when_probe_refused(tmp_path, upstream, monkeypatch
 def test_sample_resolve_failure(tmp_path, monkeypatch):
     def boom(*a, **k):
         raise RuntimeError('Sign in to confirm you are not a bot')
+
     monkeypatch.setattr(va, 'resolve_stream', boom)
     s = fc.FrameSampler(temp_dir=str(tmp_path), n_frames=2, js_runtime=None)
     with pytest.raises(fc.SamplingError, match='could not resolve a stream'):

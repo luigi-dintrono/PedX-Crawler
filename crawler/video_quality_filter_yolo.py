@@ -21,7 +21,7 @@ Usage as a one-off check:  python crawler/video_quality_filter_yolo.py VIDEO_ID 
 """
 
 import argparse
-from typing import Any, Dict, List, Tuple
+from typing import Any
 
 from filter_common import VisualFilter
 
@@ -29,7 +29,7 @@ VEHICLE_CLASSES = frozenset({'car', 'bus', 'truck', 'motorcycle', 'bicycle'})
 ROAD_FURNITURE_CLASSES = frozenset({'traffic light', 'stop sign'})
 
 
-def classify_frame(class_counts: Dict[str, int]) -> Tuple[bool, bool]:
+def classify_frame(class_counts: dict[str, int]) -> tuple[bool, bool]:
     """(street_scene, pedestrian_in_street) from per-class detection counts."""
     vehicles = sum(class_counts.get(c, 0) for c in VEHICLE_CLASSES)
     furniture = sum(class_counts.get(c, 0) for c in ROAD_FURNITURE_CLASSES)
@@ -42,8 +42,14 @@ class VideoQualityFilter(VisualFilter):
 
     backend = 'yolo'
 
-    def __init__(self, yolo_model_path: str = 'yolo26n.pt', conf: float = 0.25,
-                 threshold: float = 0.5, require_person: bool = False, **kwargs):
+    def __init__(
+        self,
+        yolo_model_path: str = 'yolo26n.pt',
+        conf: float = 0.25,
+        threshold: float = 0.5,
+        require_person: bool = False,
+        **kwargs,
+    ):
         super().__init__(threshold=threshold, **kwargs)
         self.model_name = yolo_model_path
         self.conf = conf
@@ -52,15 +58,16 @@ class VideoQualityFilter(VisualFilter):
         # unfiltered dataset as filtered.
         try:
             from ultralytics import YOLO
+
             self.yolo_model = YOLO(yolo_model_path)
         except Exception as e:
             raise RuntimeError(f"Could not load YOLO model '{yolo_model_path}': {e}") from e
 
-    def score_frames(self, paths: List[str]) -> Tuple[List[float], List[Dict[str, Any]]]:
+    def score_frames(self, paths: list[str]) -> tuple[list[float], list[dict[str, Any]]]:
         results = self.yolo_model(paths, conf=self.conf, verbose=False)
         scores, details = [], []
         for result in results:
-            counts: Dict[str, int] = {}
+            counts: dict[str, int] = {}
             classes = result.boxes.cls.tolist() if result.boxes is not None else []
             for cls in classes:
                 name = result.names[int(cls)]
@@ -86,8 +93,15 @@ def main():
     ap.add_argument('--threshold', type=float, default=0.5)
     args = ap.parse_args()
     f = VideoQualityFilter(yolo_model_path=args.model, threshold=args.threshold, n_frames=args.frames)
-    print(f.check({'id': args.video_id, 'duration_seconds': args.duration,
-                   'video_url': f'https://www.youtube.com/watch?v={args.video_id}'}))
+    print(
+        f.check(
+            {
+                'id': args.video_id,
+                'duration_seconds': args.duration,
+                'video_url': f'https://www.youtube.com/watch?v={args.video_id}',
+            }
+        )
+    )
 
 
 if __name__ == '__main__':

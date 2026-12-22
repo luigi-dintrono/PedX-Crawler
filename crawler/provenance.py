@@ -14,18 +14,45 @@ import platform
 import secrets
 import subprocess
 import sys
-from datetime import datetime, timezone
+from collections.abc import Iterable
+from datetime import UTC, datetime
 from importlib import metadata
-from typing import Any, Dict, Iterable, Optional
+from typing import Any
+
 from contracts import CONTRACT_FIELDS
 
 DECISION_FIELDS = [
-    'run_id', 'timestamp_utc', 'city', 'country_code', 'profile',
-    'search_query', 'search_language', 'search_duration', 'search_page', 'search_rank',
-    'video_id', 'title', 'channel_id', 'published_at', 'duration_seconds', 'definition',
-    'projection', 'live_broadcast', 'default_audio_language',
-    'stage', 'decision', 'reason', 'score', 'backend', 'model', 'threshold',
-    'frame_source', 'frame_timestamps', 'frame_scores', 'frame_brightness', 'time_of_day',
+    'run_id',
+    'timestamp_utc',
+    'city',
+    'country_code',
+    'profile',
+    'search_query',
+    'search_language',
+    'search_duration',
+    'search_page',
+    'search_rank',
+    'video_id',
+    'title',
+    'channel_id',
+    'published_at',
+    'duration_seconds',
+    'definition',
+    'projection',
+    'live_broadcast',
+    'default_audio_language',
+    'stage',
+    'decision',
+    'reason',
+    'score',
+    'backend',
+    'model',
+    'threshold',
+    'frame_source',
+    'frame_timestamps',
+    'frame_scores',
+    'frame_brightness',
+    'time_of_day',
 ] + CONTRACT_FIELDS
 
 
@@ -39,7 +66,8 @@ def redact_argv(argv):
             continue
         flag, sep, _ = str(arg).partition('=')
         sensitive = flag.startswith('--') and any(
-            token in flag.lower() for token in ('api-key', 'token', 'password', 'secret', 'cookies'))
+            token in flag.lower() for token in ('api-key', 'token', 'password', 'secret', 'cookies')
+        )
         if sensitive:
             out.append(flag + '=[REDACTED]' if sep else flag)
             redact_next = not sep
@@ -49,11 +77,11 @@ def redact_argv(argv):
 
 
 def utc_now() -> str:
-    return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    return datetime.now(UTC).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
 def new_run_id() -> str:
-    return datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + secrets.token_hex(2)
+    return datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ') + '-' + secrets.token_hex(2)
 
 
 class DecisionLog:
@@ -69,7 +97,7 @@ class DecisionLog:
             self._writer.writeheader()
             self._file.flush()
 
-    def write(self, row: Dict[str, Any]) -> None:
+    def write(self, row: dict[str, Any]) -> None:
         out = {}
         for key in DECISION_FIELDS:
             value = row.get(key, '')
@@ -83,7 +111,7 @@ class DecisionLog:
             self._file.close()
 
 
-def package_versions(names: Iterable[str]) -> Dict[str, Optional[str]]:
+def package_versions(names: Iterable[str]) -> dict[str, str | None]:
     versions = {}
     for name in names:
         try:
@@ -93,23 +121,29 @@ def package_versions(names: Iterable[str]) -> Dict[str, Optional[str]]:
     return versions
 
 
-def git_state(repo_dir: str) -> Dict[str, Any]:
+def git_state(repo_dir: str) -> dict[str, Any]:
     def git(*args):
-        return subprocess.run(['git', '-C', repo_dir, *args], capture_output=True, text=True,
-                              timeout=10).stdout.strip()
+        return subprocess.run(['git', '-C', repo_dir, *args], capture_output=True, text=True, timeout=10).stdout.strip()
+
     try:
-        return {'commit': git('rev-parse', 'HEAD') or None,
-                'dirty': bool(git('status', '--porcelain', '--untracked-files=no'))}
+        return {
+            'commit': git('rev-parse', 'HEAD') or None,
+            'dirty': bool(git('status', '--porcelain', '--untracked-files=no')),
+        }
     except (OSError, subprocess.SubprocessError):
         return {'commit': None, 'dirty': None}
 
 
-def environment_info(repo_dir: str, packages: Iterable[str]) -> Dict[str, Any]:
-    return {'python': sys.version.split()[0], 'platform': platform.platform(),
-            'packages': package_versions(packages), 'git': git_state(repo_dir)}
+def environment_info(repo_dir: str, packages: Iterable[str]) -> dict[str, Any]:
+    return {
+        'python': sys.version.split()[0],
+        'platform': platform.platform(),
+        'packages': package_versions(packages),
+        'git': git_state(repo_dir),
+    }
 
 
-def write_manifest(path: str, manifest: Dict[str, Any]) -> None:
+def write_manifest(path: str, manifest: dict[str, Any]) -> None:
     """Atomic JSON write (temp file + replace), safe to call repeatedly during a run."""
     os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
     tmp = path + '.tmp'

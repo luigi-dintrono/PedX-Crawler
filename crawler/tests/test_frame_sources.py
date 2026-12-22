@@ -1,8 +1,8 @@
 """Tests for the thumbnail frame source, the auto fallback and letterbox-aware brightness."""
-import pytest
-from PIL import Image
 
 import filter_common as fc
+import pytest
+from PIL import Image
 
 
 class _Resp:
@@ -26,12 +26,13 @@ class _Session:
 
 # --- ThumbnailSampler --------------------------------------------------------------
 
+
 def test_thumbnail_sampler_fetches_three_public_frames(tmp_path):
     session = _Session()
     s = fc.ThumbnailSampler(temp_dir=str(tmp_path), session=session)
     frames = s.sample('abcDEF_-123', 'https://youtu.be/x', 900)
     assert session.urls == [f'https://i.ytimg.com/vi/abcDEF_-123/{n}.jpg' for n in ('mq1', 'mq2', 'mq3')]
-    assert [f.timestamp for f in frames] == [None, None, None]   # positions are unknown, not invented
+    assert [f.timestamp for f in frames] == [None, None, None]  # positions are unknown, not invented
     assert all(open(f.path, 'rb').read() == b'jpg' for f in frames)
     s.cleanup('abcDEF_-123')
     assert list(tmp_path.iterdir()) == []
@@ -47,12 +48,14 @@ def test_thumbnail_sampler_tolerates_one_missing_but_not_two(tmp_path):
 
 def test_thumbnail_sampler_network_error_is_a_sampling_error(tmp_path):
     import requests
+
     s = fc.ThumbnailSampler(temp_dir=str(tmp_path), session=_Session(raises=requests.ConnectionError('down')))
     with pytest.raises(fc.SamplingError, match='down'):
         s.sample('v', 'u', 600)
 
 
 # --- AutoSampler -----------------------------------------------------------------------
+
 
 class _Stub:
     def __init__(self, source, error=None):
@@ -80,7 +83,7 @@ def test_auto_sampler_falls_back_once_and_stays_on_thumbnails(capsys):
     auto = fc.AutoSampler(stream, thumbs)
     assert auto.sample('v1', 'u', 600)[0].path == 'thumbnails.jpg'
     assert auto.sample('v2', 'u', 600)[0].path == 'thumbnails.jpg'
-    assert stream.calls == 1                      # not retried for the second video
+    assert stream.calls == 1  # not retried for the second video
     assert auto.last_source == 'thumbnails' and auto.stream_blocked
     assert capsys.readouterr().out.count('Note: YouTube refused the media stream') == 1
     auto.cleanup('v1')
@@ -127,12 +130,14 @@ def test_visual_result_records_frame_source(tmp_path):
 
         def cleanup(self, video_id):
             pass
+
     r = _ConstVisual(sampler=Sampler()).check({'id': 'abc', 'video_url': 'u', 'duration_seconds': 600})
     assert r.accepted and r.details['frame_source'] == 'thumbnails'
     assert r.details['frame_timestamps'] == [None, None]
 
 
 # --- letterbox-aware brightness ---------------------------------------------------------
+
 
 def _letterboxed(tmp_path, content_value, size=(160, 120), bar=20, name='lb.png'):
     img = Image.new('L', size, 0)
@@ -157,6 +162,7 @@ def test_pillarbox_bars_are_stripped_too(tmp_path):
 def _noisy_night(tmp_path, seed=0):
     """A dark scene with realistic sensor noise (0-12) and one streetlight."""
     import random
+
     rng = random.Random(seed)
     img = Image.new('L', (160, 120))
     img.putdata([rng.randint(0, 12) for _ in range(160 * 120)])
@@ -168,8 +174,9 @@ def _noisy_night(tmp_path, seed=0):
 
 def test_dark_night_frame_is_not_cropped_to_its_bright_spot(tmp_path):
     from PIL import ImageStat
+
     path, img = _noisy_night(tmp_path)
-    assert fc.strip_black_bars(img).size == img.size           # nothing mistaken for bars
+    assert fc.strip_black_bars(img).size == img.size  # nothing mistaken for bars
     luma = fc.frame_luma(path)
     assert luma == pytest.approx(ImageStat.Stat(img).mean[0], abs=0.01)
     assert fc.time_of_day_from_brightness([luma]) == 'night'

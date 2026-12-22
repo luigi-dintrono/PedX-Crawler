@@ -19,7 +19,6 @@ import re
 import threading
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Dict, Optional
 
 import requests
 
@@ -30,13 +29,13 @@ _RANGE_RE = re.compile(r'bytes=(\d*)-(\d*)')
 
 # Prefer H.264 (decodes everywhere), then any video-only stream <= max_height, then a
 # combined stream. Video-only is enough: only frames are needed, never audio.
-FORMAT_SELECTOR = ('bv*[height<={h}][vcodec^=avc1]/bv*[height<={h}]/b[height<={h}]/bv*/b')
+FORMAT_SELECTOR = 'bv*[height<={h}][vcodec^=avc1]/bv*[height<={h}]/b[height<={h}]/bv*/b'
 
 
 class StreamRefused(RuntimeError):
     """googlevideo refused the media request (typically HTTP 403: no PO token / cookies)."""
 
-    def __init__(self, status: Optional[int]):
+    def __init__(self, status: int | None):
         super().__init__(f"media server refused the request (HTTP {status})")
         self.status = status
 
@@ -44,18 +43,27 @@ class StreamRefused(RuntimeError):
 @dataclass
 class Stream:
     url: str
-    headers: Dict[str, str] = field(default_factory=dict)
-    filesize: Optional[int] = None
+    headers: dict[str, str] = field(default_factory=dict)
+    filesize: int | None = None
     format_id: str = ''
-    height: Optional[int] = None
+    height: int | None = None
 
 
-def resolve_stream(video_url: str, max_height: int = 720, cookies_file: Optional[str] = None,
-                   js_runtime: Optional[str] = None) -> Stream:
+def resolve_stream(
+    video_url: str, max_height: int = 720, cookies_file: str | None = None, js_runtime: str | None = None
+) -> Stream:
     """Pick a format with yt-dlp and return its direct URL (no download)."""
     import yt_dlp
-    opts = {'quiet': True, 'no_warnings': True, 'noplaylist': True, 'skip_download': True,
-            'format': FORMAT_SELECTOR.format(h=max_height), 'socket_timeout': 30, 'retries': 2}
+
+    opts = {
+        'quiet': True,
+        'no_warnings': True,
+        'noplaylist': True,
+        'skip_download': True,
+        'format': FORMAT_SELECTOR.format(h=max_height),
+        'socket_timeout': 30,
+        'retries': 2,
+    }
     if cookies_file:
         opts['cookiefile'] = cookies_file
     if js_runtime:
@@ -65,9 +73,13 @@ def resolve_stream(video_url: str, max_height: int = 720, cookies_file: Optional
     chosen = (info.get('requested_formats') or [info])[0]  # the video part of a merge
     if not chosen.get('url'):
         raise RuntimeError('yt-dlp returned no direct URL for the selected format')
-    return Stream(url=chosen['url'], headers=dict(chosen.get('http_headers') or {}),
-                  filesize=chosen.get('filesize') or chosen.get('filesize_approx'),
-                  format_id=str(chosen.get('format_id', '')), height=chosen.get('height'))
+    return Stream(
+        url=chosen['url'],
+        headers=dict(chosen.get('http_headers') or {}),
+        filesize=chosen.get('filesize') or chosen.get('filesize_approx'),
+        format_id=str(chosen.get('format_id', '')),
+        height=chosen.get('height'),
+    )
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -117,8 +129,7 @@ class _Handler(BaseHTTPRequestHandler):
             while pos <= end:
                 stop = min(pos + CHUNK_BYTES - 1, end)
                 headers = {**self.server.headers, 'Range': f'bytes={pos}-{stop}'}
-                with self.server.session.get(self.server.url, headers=headers, stream=True,
-                                             timeout=30) as upstream:
+                with self.server.session.get(self.server.url, headers=headers, stream=True, timeout=30) as upstream:
                     if upstream.status_code != 206:
                         self.server.upstream_status = upstream.status_code
                         return  # truncated body; ffmpeg reports the short read
@@ -135,7 +146,7 @@ class ChunkedRangeProxy:
 
     def __init__(self, stream: Stream):
         self.stream = stream
-        self._server: Optional[ThreadingHTTPServer] = None
+        self._server: ThreadingHTTPServer | None = None
 
     def _probe_total(self, session) -> int:
         headers = {**self.stream.headers, 'Range': 'bytes=0-0'}
@@ -163,7 +174,7 @@ class ChunkedRangeProxy:
         return f'http://127.0.0.1:{self._server.server_address[1]}/video'
 
     @property
-    def upstream_status(self) -> Optional[int]:
+    def upstream_status(self) -> int | None:
         """HTTP status of the first refused upstream chunk request, if any (e.g. 403)."""
         return self._server.upstream_status if self._server else None
 

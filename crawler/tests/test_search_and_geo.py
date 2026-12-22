@@ -1,15 +1,15 @@
 """Tests for search_profiles.py, gazetteer.py and provenance.py."""
+
 import csv
 import json
 
-import pytest
-
 import gazetteer as gz_mod
 import provenance
+import pytest
 import search_profiles as sp
 
-
 # --- search profiles ---------------------------------------------------------------
+
 
 def test_profiles_are_well_formed():
     for profile in sp.PROFILES.values():
@@ -35,15 +35,18 @@ def test_templates_fall_back_to_base_language():
     assert p.templates(None) == p.terms['en']
 
 
-@pytest.mark.parametrize("spec,country_langs,expected", [
-    ('auto', ['ja'], ['ja', 'en']),
-    ('auto', ['en'], ['en']),
-    ('auto', [], ['en']),
-    ('auto', ['sw'], ['en']),          # no Swahili templates -> English only
-    ('none', ['ja'], [None]),
-    ('de,en', [], ['de', 'en']),
-    ('xx', [], ['en']),
-])
+@pytest.mark.parametrize(
+    "spec,country_langs,expected",
+    [
+        ('auto', ['ja'], ['ja', 'en']),
+        ('auto', ['en'], ['en']),
+        ('auto', [], ['en']),
+        ('auto', ['sw'], ['en']),  # no Swahili templates -> English only
+        ('none', ['ja'], [None]),
+        ('de,en', [], ['de', 'en']),
+        ('xx', [], ['en']),
+    ],
+)
 def test_resolve_languages(spec, country_langs, expected):
     assert sp.resolve_languages(spec, sp.PROFILES['dashcam'], country_langs) == expected
 
@@ -52,8 +55,11 @@ def test_build_streams_order_and_local_name():
     p = sp.PROFILES['dashcam']
     streams = sp.build_streams(p, 'Moscow', ['ru', 'en'], ['medium', 'long'], local_name='Москва')
     assert [(s.query, s.language, s.duration) for s in streams] == [
-        ('Москва на машине', 'ru', 'medium'), ('Москва на машине', 'ru', 'long'),
-        ('Moscow driving 4K', 'en', 'medium'), ('Moscow driving 4K', 'en', 'long')]
+        ('Москва на машине', 'ru', 'medium'),
+        ('Москва на машине', 'ru', 'long'),
+        ('Moscow driving 4K', 'en', 'medium'),
+        ('Moscow driving 4K', 'en', 'long'),
+    ]
     all_terms = sp.build_streams(p, 'Moscow', ['ru', 'en'], ['any'], all_terms=True)
     assert len(all_terms) == len(p.terms['ru']) + len(p.terms['en'])
     assert all_terms[0].language == 'ru' and all_terms[1].language == 'en'  # interleaved by rank
@@ -65,6 +71,7 @@ def test_crossing_profile_keeps_original_queries():
 
 
 # --- gazetteer ------------------------------------------------------------------------
+
 
 @pytest.fixture(scope='module')
 def gz():
@@ -79,10 +86,18 @@ def test_normalize_name():
     assert gz_mod.normalize_name('Köln') == 'koln'
 
 
-@pytest.mark.parametrize("tag,code", [
-    ('de-DE', 'de'), ('ja', 'ja'), ('zh-TW', 'zh-Hant'), ('zh-CN', 'zh-Hans'), ('zh', 'zh-Hans'),
-    ('fil', None), ('', None),
-])
+@pytest.mark.parametrize(
+    "tag,code",
+    [
+        ('de-DE', 'de'),
+        ('ja', 'ja'),
+        ('zh-TW', 'zh-Hant'),
+        ('zh-CN', 'zh-Hans'),
+        ('zh', 'zh-Hans'),
+        ('fil', None),
+        ('', None),
+    ],
+)
 def test_to_relevance_language(tag, code):
     assert gz_mod.to_relevance_language(tag) == code
 
@@ -133,6 +148,7 @@ def test_country_info(gz):
 
 
 # --- provenance ----------------------------------------------------------------------
+
 
 def test_decision_log_appends_with_single_header(tmp_path):
     path = tmp_path / 'runs' / 'r1' / 'decisions.csv'
