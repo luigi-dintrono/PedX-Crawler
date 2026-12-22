@@ -1,5 +1,8 @@
 """Tests for scripts/validate_filters.py: the pure report logic and helpers (no network)."""
 
+import sys
+import types
+
 import pytest
 
 pytest.importorskip('scipy')
@@ -86,3 +89,39 @@ def test_wilson_and_fmt(vf):
     p, lo, hi = vf.wilson(50, 100)
     assert p == 0.5 and 0.40 < lo < 0.41 and 0.59 < hi < 0.60
     assert vf.fmt(0, 0) == 'n/a' and '(3/4)' in vf.fmt(3, 4)
+
+
+def test_scores_are_recomputed_for_another_checkpoint(vf, tmp_path, monkeypatch, capsys):
+    """Scoring with a second model used to skip every video and report the first model's scores."""
+    runs = []
+
+    def backend(value, detail):
+        class Filter:
+            def __init__(self, **kwargs):
+                self.model = kwargs.get('model_name') or kwargs['yolo_model_path']
+
+            def score_frames(self, frames):
+                runs.append(self.model)
+                return [value] * len(frames), [detail] * len(frames)
+
+        return Filter
+
+    yolo = types.SimpleNamespace(VideoQualityFilter=backend(1.0, {'pedestrian': True, 'counts': {}}))
+    internvl = types.SimpleNamespace(VideoQualityFilterInternVL3=backend(0.9, {}))
+    monkeypatch.setitem(sys.modules, 'video_quality_filter_yolo', yolo)
+    monkeypatch.setitem(sys.modules, 'video_quality_filter_internvl3', internvl)
+    monkeypatch.setattr(vf.fc, 'frame_luma', lambda path: 100.0)
+    out = str(tmp_path)
+    vf.write_json(tmp_path.joinpath('set.json').as_posix(), {'p': _item(1, 'curated'), 'n': _item(0, 'easy')})
+    for model in ('1B', '1B', '8B'):
+        vf.main(['score', '--out-dir', out, '--yolo-model', 'n.pt', '--internvl3-model', model])
+    assert runs == ['n.pt', '1B', 'n.pt', '1B', '8B', '8B']
+    vf.main(['report', '--out-dir', out])
+    assert 'internvl_model: 8B' in capsys.readouterr().out
+
+    path = tmp_path.joinpath('scores.json').as_posix()
+    scores = vf.read_json(path)
+    scores['p']['internvl_model'] = '1B'  # an interrupted run
+    vf.write_json(path, scores)
+    with pytest.raises(SystemExit, match='mixes internvl_model'):
+        vf.main(['report', '--out-dir', out])

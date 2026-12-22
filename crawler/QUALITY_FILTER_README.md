@@ -80,9 +80,9 @@ carry about 99% of the probability mass, which confirms the token IDs. The promp
 [video_quality_filter_internvl3.py](video_quality_filter_internvl3.py) and is part of what
 `evaluate_filter.py` should validate.
 
-**Only `InternVL3-1B-hf` was run** (on CUDA, bfloat16). The default `InternVL3-8B-hf`
-(~16 GB) has not been run or validated here; expect different score distributions and
-re-check `--threshold` before using it.
+Both `InternVL3-1B-hf` and the default `InternVL3-8B-hf` were run on CUDA in bfloat16 (see
+Validation). On an RTX 4090 the 8B model needs 15 GB of GPU memory, 0.5 s per video on thumbnails
+and 1.6 s on five 720p frames. The 1B model needs about 2 GB, 0.3 s and 1 s.
 
 ### Time of day
 
@@ -132,22 +132,25 @@ Negatives rejected by the default configuration, by group: cooking, podcast, gam
 GTA and train cab 100% (40/40 each); drone 98% (39/40); timelapse 85% (33/39); **car interior and
 showroom walkarounds only 15%** (6/40). A vehicle detector scores car reviews as street scenes.
 
-**Results, InternVL3-1B-hf** (same videos, mean P(yes) over the 3 frames, bfloat16 on CUDA):
+**Results, InternVL3** (same videos, metadata filter + mean P(yes) over the 3 frames, bfloat16 on
+CUDA). ROC-AUC of the InternVL3 score alone is 0.971 (8B) and 0.960 (1B):
 
-| Configuration | Sensitivity | Specificity |
-|---|---|---|
-| InternVL3 only, threshold 0.5 | 95.4% [91.5-97.6] (186/195) | 93.5% [90.6-95.5] (373/399) |
-| **Metadata + InternVL3, threshold 0.5 (default)** | **92.3% [87.7-95.3] (180/195)** | **98.5% [96.8-99.3] (393/399)** |
-| Metadata + InternVL3, threshold 0.4 | 94.4% [90.2-96.8] (184/195) | 98.5% [96.8-99.3] (393/399) |
-| Metadata + InternVL3, threshold 0.6 | 87.2% [81.8-91.2] (170/195) | 98.5% [96.8-99.3] (393/399) |
+| Checkpoint | Threshold | Sensitivity | Specificity |
+|---|---|---|---|
+| **8B (default)** | **0.5 (default)** | **95.4% [91.5-97.6] (186/195)** | **96.2% [93.9-97.7] (384/399)** |
+| 8B | 0.4 | 95.9% [92.1-97.9] (187/195) | 95.2% [92.7-96.9] (380/399) |
+| 8B | 0.6 | 93.8% [89.6-96.4] (183/195) | 97.2% [95.1-98.5] (388/399) |
+| 1B | 0.5 | 92.3% [87.7-95.3] (180/195) | 98.5% [96.8-99.3] (393/399) |
+| 1B | 0.4 | 94.4% [90.2-96.8] (184/195) | 98.5% [96.8-99.3] (393/399) |
+| 1B | 0.6 | 87.2% [81.8-91.2] (170/195) | 98.5% [96.8-99.3] (393/399) |
 
-InternVL3 rejected all 40 car walkarounds (YOLO: 4/40). All 6 negatives that passed the default
-configuration are timelapse results, and some of those are real driving videos. **On this
-evidence InternVL3 is the better backend when a GPU is available**; YOLO is the CPU option. Only
-the 1B checkpoint was run; the default 8B was not. An October 2026 run scored only 100 of the
-negatives with InternVL3 and rejected all of them.
-
-Scoring takes about 0.3 s per video on thumbnails and 1 s on five 720p frames (1B checkpoint).
+At 0.5 the 8B model kept 6 curated videos that the 1B model rejected, and 9 more negatives (exact
+McNemar p = 0.031 and p = 0.004). Both models passed the same 6 timelapse results, whose titles
+describe real driving videos. The other 9 that the 8B model passed are 6 car walkarounds, 2 drone
+results and 1 train result. **The 1B model at threshold 0.4 is within 1 point of the 8B model on
+sensitivity, rejects more negatives and needs a seventh of the GPU memory.** Threshold 0.4 was
+compared on these same videos, so confirm it on hand-labelled data. Both checkpoints outperform
+YOLO here. YOLO is the CPU option.
 
 Reproduce with `scripts/validate_filters.py` (`collect`, `score --internvl3-model
 OpenGVLab/InternVL3-1B-hf`, `report`).

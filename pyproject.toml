@@ -4,6 +4,8 @@ version = "0.2.0"
 description = "Discovers YouTube road-user videos by city for the PedX pipeline (Crawler -> Insight -> Visualizer)"
 readme = "README.md"
 requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
 
 # Core: crawl + bridge, no ML. `pip install -e .`
 dependencies = [
