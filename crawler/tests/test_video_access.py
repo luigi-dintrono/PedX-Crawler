@@ -161,6 +161,7 @@ def test_sample_resolve_failure(tmp_path, monkeypatch, message, shown):
     [
         RuntimeError("ERROR: [youtube] abc: Sign in to confirm you're not a bot."),
         RuntimeError('ERROR: unable to download API page: HTTP Error 429: Too Many Requests'),
+        RuntimeError('ERROR: [youtube] abc: This content isn\u2019t available, try again later.'),
         ModuleNotFoundError("No module named 'yt_dlp'"),
     ],
 )

@@ -321,7 +321,9 @@ class AccessDeniedError(StreamUnavailableError):
 
 
 # yt-dlp's wording when YouTube stops serving this IP address or session.
-_REFUSED_RE = re.compile(r"not a bot|HTTP Error 4(?:03|29)|rate-limited by YouTube", re.IGNORECASE)
+_REFUSED_RE = re.compile(
+    r"not a bot|HTTP Error 4(?:03|29)|rate-limited by YouTube|content isn.t available, try again later", re.IGNORECASE
+)
 
 
 def last_line(error) -> str:
@@ -577,7 +579,7 @@ class VisualFilter:
         sampler=None,
         temp_dir: str = 'tmp',
         n_frames: int = 5,
-        frame_source: str = 'auto',
+        frame_source: str = 'thumbnails',
         **sampler_kwargs,
     ):
         self.threshold = threshold

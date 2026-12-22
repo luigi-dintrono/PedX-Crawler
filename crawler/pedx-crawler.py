@@ -970,10 +970,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     visual.add_argument(
         '--frame-source',
-        choices=['auto', 'stream', 'thumbnails'],
-        default='auto',
-        help="Where frames come from: 'stream' = full-resolution frames spread across the video (needs cookies or a PO-token plugin), "
-        "'thumbnails' = YouTube's 3 public 320x180 auto-generated frames (no token needed), 'auto' = stream, falling back to thumbnails once YouTube refuses it (default)",
+        choices=['thumbnails', 'stream', 'auto'],
+        default='thumbnails',
+        help="Where frames come from: 'thumbnails' = YouTube's 3 public 320x180 auto-generated frames (default; validated, "
+        "same evidence for every video), 'stream' = 720p frames spread across the video (~7 s per video; YouTube limits "
+        "guest sessions to about 300 videos per hour), 'auto' = stream until it becomes unavailable, then thumbnails",
     )
     visual.add_argument(
         '--require-person',

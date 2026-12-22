@@ -42,17 +42,11 @@ each one, average, compare to `--threshold`.
 
 | Source | Frames | Needs | Notes |
 |---|---|---|---|
-| `stream` | `--frames N` (default 5) at the midpoints of N equal slices of the video (10%, 30%, ... 90%), full resolution | YouTube must serve the media: cookies or a PO-token plugin | yt-dlp (Python API) resolves the stream; ffmpeg seeks through a localhost range proxy ([video_access.py](video_access.py)) |
-| `thumbnails` | YouTube's 3 auto-generated frames `mq1`-`mq3` (320x180) | nothing: public `i.ytimg.com` images | positions are not guaranteed (commonly the 25/50/75% marks); timestamps are logged as null; small pedestrians can be missed |
-| `auto` (default) | `stream`, then `thumbnails` for the rest of the run once YouTube refuses the stream | - | `decisions.csv` records `frame_source` per verdict |
+| `thumbnails` (default) | YouTube's 3 auto-generated frames `mq1` to `mq3` (320x180) | nothing: public `i.ytimg.com` images | positions are not documented (commonly the 25/50/75% marks); timestamps are logged as null; small pedestrians can be missed |
+| `stream` | `--frames N` (default 5) at the midpoints of N equal slices of the video (10%, 30%, ... 90%), up to 720p | ffmpeg, yt-dlp and a JavaScript runtime | about 7 s per video; at least half of the frames must be readable; see [video_access.py](video_access.py) |
+| `auto` | `stream`, then `thumbnails` for the rest of the run once the stream is unavailable | as `stream` | mixes two kinds of evidence in one run |
 
-Why `auto`: without cookies or a PO-token plugin, YouTube served only the first ~6 MB of
-the one video tested and refused deeper seeks (HTTP 403); see the README's
-[Visual filter access](../README.md#visual-filter-access). With `--frame-source stream`
-the check returns `error` (never `accept`) and the run aborts after
-`--max-consecutive-errors` consecutive failures. Black letterbox/pillarbox bars are
-excluded from the brightness measurement (only when present symmetrically on both sides and
-near-pure black, so dark night frames are never cropped).
+`thumbnails` is the default because it gives every video the same evidence and the validation below used it. The README's [Visual filter access](../README.md#visual-filter-access) covers rate limits and refusals. The stream counts as unavailable when YouTube refuses it, asks for a bot check or rate-limits the session, and when ffmpeg or yt-dlp is missing. Symmetric, near-pure black letterbox bars are excluded from the brightness measurement.
 
 ### YOLO (`--filter yolo`)
 
@@ -190,13 +184,11 @@ pip install -e ".[yolo]"        # or ".[internvl3]"; stream frames also need ffm
 ```
 
 Windows: `winget install ffmpeg`; macOS: `brew install ffmpeg`; Debian/Ubuntu:
-`apt install ffmpeg`. Thumbnail frames need neither ffmpeg nor yt-dlp. For a GPU, install a
-CUDA build of `torch` first.
+`apt install ffmpeg`. Thumbnail frames need neither ffmpeg nor yt-dlp. For a GPU, use
+`uv sync --extra internvl3`, which installs CUDA builds of `torch`.
 
 Troubleshooting:
 
-* Importing Transformers fails with a torch/torchaudio CUDA-version mismatch: reinstall
-  `torchaudio` to match `torch`, or uninstall it (the filters do not use audio).
 * InternVL3 hangs while loading: `from_pretrained` contacts the Hugging Face hub even when
   the weights are cached. Once the model is downloaded, set `HF_HUB_OFFLINE=1`.
 * A shared GPU: inference can stall for minutes while another job saturates it. The crawler
