@@ -31,8 +31,8 @@ cities file ─► search streams ─► candidates ─► metadata filter ─�
    video, `#shorts`, game footage / simulators, compilations, time-lapses and videos whose
    title says they are sped up (`3x Speed`). See [crawler/QUALITY_FILTER_README.md](crawler/QUALITY_FILTER_README.md).
 4. **Visual filter** (optional) - scores frames with YOLO or InternVL3 and accepts or
-   rejects. Frames come from the full stream (5 frames spread across the video) when YouTube
-   serves it, otherwise automatically from YouTube's 3 public thumbnail frames - see
+   rejects. Frames come from YouTube's 3 public thumbnail frames by default. 720p frames
+   spread across the video are available with `--frame-source stream`; see
    [Visual filter access](#visual-filter-access). Validation results are in
    [crawler/QUALITY_FILTER_README.md](crawler/QUALITY_FILTER_README.md#validation).
 5. **Record** - every examined candidate is logged with its search provenance and verdict.
@@ -48,8 +48,9 @@ make run                  # crawl data/cities.txt with the metadata filter
 ```
 
 On Windows pass `PYTHON=py` (e.g. `make test-unit PYTHON=py`); `python3` is usually a
-Microsoft Store stub there. Install the visual-filter extras only if you need them -
-`pip install -e ".[yolo]"` or `".[internvl3]"` - and put `ffmpeg` on your `PATH`.
+Microsoft Store stub there. Install the visual-filter extras only if you need them:
+`uv sync --extra yolo` or `uv sync --extra internvl3` (or the same extras with
+`pip install -e`). `--frame-source stream` also needs `ffmpeg` on your `PATH`.
 
 Get a YouTube Data API v3 key from the [Google Cloud Console](https://console.cloud.google.com/apis/library/youtube.googleapis.com).
 It is read from `--api-key`, `--api-key-file` or `$YOUTUBE_API_KEY` (`.env` is loaded).
@@ -64,7 +65,12 @@ Portland,US
 # Optional fourth/fifth fields disambiguate same-country names:
 Portland,US,,ME
 # City,CC,Local name,Admin1 code,GeoNames ID
+# Quote names that contain a comma:
+"Washington, D.C.",US
 ```
+
+Country codes are ISO 3166-1 alpha-2. ISO alpha-3 codes, English country names and `UK` are
+converted, and an unknown code stops the run before any quota is spent.
 
 Always give the country code where you can: bare names are ambiguous (Portland, OR vs
 ME; London, GB vs CA). The crawler resolves a missing code from GeoNames by population and
@@ -76,8 +82,9 @@ location**. `city_id` / `searched_city_id` are `geonames:<id>` when an unambiguo
 gazetteer match or explicit ID is available; otherwise they are deterministic
 `place:<country>:<admin1>:<name>` keys. Tokens use NFKD normalization, remove
 combining marks, casefold, replace non-alphanumeric runs with `-`, and use
-`unknown` for empty components. Supply an admin1 code or GeoNames ID for ambiguous
-places. Search relevance, an uploader geotag, and a street-scene filter do not
+`unknown` for empty components. An ambiguous city keeps a `place:` key, so the bridge adds a
+separate row for it instead of merging it into a city it may not be. Supply an admin1 code
+(`Santa Fe,US,,NM`) or a GeoNames ID to merge it with the existing row. Search relevance, an uploader geotag, and a street-scene filter do not
 verify a video's city. `verified_city_id` stays blank and `eligibility_status`
 stays `unverified` until an explicit review includes
 `location_verification_source` (for example `human:review-42`).
@@ -121,7 +128,7 @@ dashcam window keeps about 96% of the curated PedX-Insight videos (2.2% are shor
 | `--require-title-keywords` | Also require a profile keyword in the title or tags | off |
 | `--filter {none,yolo,internvl3}` | Visual filter backend | none |
 | `--threshold F` | Acceptance threshold on the mean frame score | 0.5 |
-| `--frame-source {auto,stream,thumbnails}` | `stream`: 5 full-resolution frames spread across the video (needs cookies or a PO-token plugin); `thumbnails`: YouTube's 3 public 320x180 frames (no token needed); `auto`: stream, falling back to thumbnails once YouTube refuses it | `auto` |
+| `--frame-source {thumbnails,stream,auto}` | `thumbnails`: YouTube's 3 public 320x180 frames; `stream`: 720p frames spread across the video (about 7 s per video); `auto`: stream until it becomes unavailable, then thumbnails | `thumbnails` |
 | `--frames N` | Frames sampled across each video (stream source only) | 5 |
 | `--require-person` | YOLO only: also require a person in a street-scene frame (off by default: it rejected 64% of curated videos) | off |
 | `--yolo-model`, `--yolo-conf` | YOLO checkpoint and detection confidence | `yolo26n.pt`, 0.25 |
@@ -142,39 +149,26 @@ a min-max estimate.
 
 ## Visual filter access
 
-Reading frames from the video stream is the best source (full resolution, spread across the
-whole video), but **in October 2026, on a machine with no cookies and no PO-token plugin,
-yt-dlp could reach only the first ~6 MB of the one video tested, and any seek deeper into
-the stream failed with HTTP 403** (YouTube's current player clients appear to require a PO
-token or a logged-in session for the rest). yt-dlp's own full download of that video failed
-the same way, so PedX-Insight's `run.py` downloads may be subject to the same requirement.
-This was observed on a single video and network, not surveyed.
+`--frame-source` selects the evidence that the visual filter sees. Every verdict records it as `frame_source`.
 
-What the crawler does about it:
+| Source | Evidence | Cost per video | Needs |
+|---|---|---|---|
+| `thumbnails` (default) | 3 auto-generated 320x180 frames (`mq1` to `mq3`) from `i.ytimg.com` | about 0.1 s | nothing |
+| `stream` | `--frames` (default 5) frames up to 720p, spread evenly across the video | about 7 s | `ffmpeg`, yt-dlp, a JavaScript runtime (deno or node) |
+| `auto` | `stream` until it becomes unavailable, then `thumbnails` for the rest of the run | mixed | as `stream` |
 
-* **Thumbnail fallback (`--frame-source auto`, the default).** YouTube publishes three
-  auto-generated 320x180 frames per video (`mq1`-`mq3`, commonly documented as roughly the
-  25%, 50% and 75% marks; the positions are not guaranteed) at public `i.ytimg.com` URLs that
-  need no token, login, yt-dlp or ffmpeg. Once YouTube refuses the media stream, the rest
-  of the run uses them. They are low resolution (small pedestrians can be missed) and only
-  three, but they let the filters run anywhere, and the validation in
-  [crawler/QUALITY_FILTER_README.md](crawler/QUALITY_FILTER_README.md#validation) was done
-  on them. Every verdict records its `frame_source`.
-* **Stream frames** work when YouTube serves the media. ffmpeg cannot read YouTube URLs
-  directly (it sends open-ended range requests, which are refused), so frames are read
-  through a small localhost range-chunking proxy ([crawler/video_access.py](crawler/video_access.py)).
-* `--frame-source stream` is strict: a refused stream fails the check **closed** (the video
-  is not accepted), and **the run aborts after `--max-consecutive-errors` (default 5)
-  failures in a row**, saving what it has. The same abort applies to any other visual
-  failure (model error, ffmpeg error, network).
+Use `thumbnails` for datasets. All videos are then judged on the same kind of evidence, and the published validation used it. Thumbnails can miss small pedestrians, and YouTube does not document their positions in the video.
 
-To get full-resolution stream frames, give yt-dlp either:
+Use `stream` for small sets where resolution matters. [yt-dlp documents](https://github.com/yt-dlp/yt-dlp/wiki/Extractors) a guest limit of about 300 videos per hour, after which YouTube refuses the session for a while. A long `auto` run therefore mixes both kinds of evidence. A refused session also affects PedX-Insight downloads from the same IP address.
 
-1. **Login cookies:** `--ytdlp-cookies cookies.txt` (export from a browser you are signed
-   in with; treat the file as a credential and keep it out of git), or
-2. **A PO-token provider plugin** installed next to yt-dlp, e.g.
-   [bgutil-ytdlp-pot-provider](https://github.com/Brainicism/bgutil-ytdlp-pot-provider);
-   yt-dlp loads installed plugins automatically.
+How the stream is read ([crawler/video_access.py](crawler/video_access.py)): yt-dlp selects an HLS format, and ffmpeg fetches only the segments around each timestamp. In December 2026 this worked without cookies or a PO token for all 4 available videos tested. The direct `https` formats are the fallback. They are read through a localhost proxy that turns ffmpeg's open-ended range requests into bounded ones.
+
+If YouTube refuses the session, wait, or give yt-dlp one of the following:
+
+1. **Login cookies:** `--ytdlp-cookies cookies.txt`, exported from a browser you are signed in with. Treat the file as a credential and keep it out of git.
+2. **A PO-token provider plugin** installed next to yt-dlp, such as [bgutil-ytdlp-pot-provider](https://github.com/Brainicism/bgutil-ytdlp-pot-provider). yt-dlp loads installed plugins automatically.
+
+With `--frame-source stream`, a refused stream fails the check closed: the video is rejected with an `error` decision. The run aborts after `--max-consecutive-errors` (default 5) such failures in a row and keeps the results so far.
 
 ## Output
 
@@ -307,25 +301,21 @@ validate full-stream frames or the default 8B model.
 
 Checked against the 2,346 hand-geocoded cities of PedX-Insight's `mapping.csv` (with the
 country code supplied): 83% resolve; the median error is 0.6 km, 90th percentile 4.3 km.
-Among unambiguous matches 2.2% are more than 50 km off - almost all US towns that share a
-name with another US town (the bridge reports "ambiguous" for these). Names are matched on
+Among matches that are not flagged as ambiguous, 1.5% (28 of 1,849) are more than 50 km off.
+Almost all of them are US towns that share a name with a larger US town. Names are matched on
 the GeoNames primary name before alternate names, because alternates include nicknames
 ("Crescent City" is also an alternate name of New Orleans).
 
 ## Tests and CI
 
 ```bash
-make test-unit        # 239 offline tests; ML libraries are stubbed, no network needed
+make test-unit        # offline tests; ML libraries are stubbed, no network needed
+make lint             # ruff check --fix and ruff format
 ```
 
-The current suite passes on Python 3.12; GitHub Actions runs it on Python 3.12
-and 3.14, as configured in [.github/workflows/tests.yml](.github/workflows/tests.yml).
-The live paths (YouTube search, yt-dlp, ffmpeg, model inference) are exercised by `make smoke`,
-not by the suite.
+GitHub Actions installs from `uv.lock`, checks lint and format, and runs the suite on Python 3.12, 3.14 and 3.15 on Linux and on Python 3.14 on Windows ([.github/workflows/tests.yml](.github/workflows/tests.yml)). `make smoke` exercises the live paths (YouTube search, yt-dlp, ffmpeg, model inference), which the suite does not cover.
 
-`uv.lock` pins every dependency of every extra (`make install-locked` = `uv sync --locked
---extra dev`). For the ML extras on Windows with a GPU, install a CUDA build of `torch`
-with pip first instead: the lock pins the PyPI `torch` wheel, which is CPU-only on Windows.
+`uv.lock` pins every dependency of every extra (`make install-locked`). On Windows and Linux, `uv` takes `torch` and `torchvision` from PyTorch's CUDA 13.2 index, configured in `pyproject.toml`. Plain `pip` ignores that setting and installs the CPU-only wheel on Windows. Refresh all pins with `uv lock --upgrade`.
 
 ## Project structure
 
@@ -337,6 +327,7 @@ crawler/
   video_quality_filter_yolo.py     # YOLO backend
   video_quality_filter_internvl3.py# InternVL3 backend (native Transformers)
   video_access.py                  # yt-dlp stream resolution + localhost range proxy for ffmpeg
+  youtube_api.py                   # YouTube Data API client (key sent as a header)
   gazetteer.py                     # offline GeoNames city / country lookup
   contracts.py                    # additive city identity and per-video evidence fields
   provenance.py                    # decisions.csv + manifest.json
@@ -350,7 +341,7 @@ data/cities*.txt, data/outputs/    # inputs; committed reference outputs
 pyproject.toml, uv.lock            # dependencies, optional extras, pinned versions
 ```
 
-Requires Python 3.10+ (the ML extras follow their own libraries' requirements).
+Requires Python 3.12 or newer.
 
 ## License
 

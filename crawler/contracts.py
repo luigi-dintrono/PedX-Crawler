@@ -7,14 +7,25 @@ casefold, replace non-alphanumeric runs by '-', and include country and admin1.
 
 import unicodedata
 
-
 IDENTITY_FIELDS = [
-    'city_id', 'searched_city_id', 'verified_city_id', 'eligibility_status',
-    'location_verification_source', 'admin1_code', 'geonameid', 'city_identity_source',
+    'city_id',
+    'searched_city_id',
+    'verified_city_id',
+    'eligibility_status',
+    'location_verification_source',
+    'admin1_code',
+    'geonameid',
+    'city_identity_source',
 ]
 EVIDENCE_FIELDS = [
-    'discovery_run_id', 'discovered_at', 'recording_date', 'recording_date_source',
-    'clip_start_seconds', 'clip_end_seconds', 'sampling_strategy', 'search_order',
+    'discovery_run_id',
+    'discovered_at',
+    'recording_date',
+    'recording_date_source',
+    'clip_start_seconds',
+    'clip_end_seconds',
+    'sampling_strategy',
+    'search_order',
 ]
 CONTRACT_FIELDS = IDENTITY_FIELDS + EVIDENCE_FIELDS
 
@@ -46,19 +57,24 @@ def contract_values(row, city=None, country_code=None, admin1_code=None, geoname
     explicit = row.get('searched_city_id') or row.get('city_id')
     searched = city_identity(city or row.get('city', ''), cc, admin, geo, explicit)
     values = {key: row.get(key, '') or '' for key in CONTRACT_FIELDS}
-    values.update(city_id=searched, searched_city_id=searched, admin1_code=admin or '',
-                  geonameid=str(geo) if geo else '',
-                  city_identity_source=row.get('city_identity_source') or
-                  ('geonames' if searched.startswith('geonames:') else 'country_admin_name'),
-                  eligibility_status=row.get('eligibility_status') or 'unverified',
-                  recording_date_source=row.get('recording_date_source') or 'unknown',
-                  discovery_run_id=row.get('discovery_run_id') or row.get('run_id') or '')
+    values.update(
+        city_id=searched,
+        searched_city_id=searched,
+        admin1_code=admin or '',
+        geonameid=str(geo) if geo else '',
+        city_identity_source=row.get('city_identity_source')
+        or ('geonames' if searched.startswith('geonames:') else 'country_admin_name'),
+        eligibility_status=row.get('eligibility_status') or 'unverified',
+        recording_date_source=row.get('recording_date_source') or 'unknown',
+        discovery_run_id=row.get('discovery_run_id') or row.get('run_id') or '',
+    )
     values['location_verification_source'] = str(values['location_verification_source']).strip()
     values['verified_city_id'] = str(values['verified_city_id']).strip()
     # A key alone is not a verified assertion. Keep verification only with its evidence.
     if not values['location_verification_source']:
         values['verified_city_id'] = ''
     if values['eligibility_status'] in ('verified', 'eligible', 'approved') and (
-            not values['location_verification_source'] or not values['verified_city_id']):
+        not values['location_verification_source'] or not values['verified_city_id']
+    ):
         values['eligibility_status'] = 'unverified'
     return values

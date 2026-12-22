@@ -8,16 +8,16 @@ curated PedX-Insight dataset); see search_profiles.py. Every examined candidate 
 recorded with its search provenance and filter decision under <output dir>/runs/<run id>/.
 """
 
+import argparse
+import csv
+import glob
+import html
 import os
 import re
 import sys
-import csv
-import html
-import time
-import argparse
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from typing import List, Dict, Any, Optional, Tuple
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
+from typing import Any
 
 # Windows consoles default to a legacy code page (cp1252); printing a video title
 # containing an emoji then raises UnicodeEncodeError, which the search loop's
@@ -28,17 +28,14 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-from googleapiclient.discovery import build
-from googleapiclient.errors import HttpError
-from dotenv import load_dotenv
-
-from filter_common import (COMMON_NEGATIVE_KEYWORDS, FilterResult, MetadataFilter,
-                           time_of_day_from_title)
-from gazetteer import Gazetteer
 from contracts import CONTRACT_FIELDS, IDENTITY_FIELDS, city_identity, contract_values
+from dotenv import load_dotenv
+from filter_common import COMMON_NEGATIVE_KEYWORDS, FilterResult, MetadataFilter, time_of_day_from_title
+from gazetteer import Gazetteer
+from googleapiclient.errors import HttpError
 from provenance import DecisionLog, environment_info, new_run_id, redact_argv, utc_now, write_manifest
-from search_profiles import (PROFILES, VALID_DEFINITIONS, VALID_DURATIONS, SearchStream,
-                             build_streams, resolve_languages)
+from search_profiles import PROFILES, VALID_DEFINITIONS, VALID_DURATIONS, SearchStream, build_streams, resolve_languages
+from youtube_api import build_youtube
 
 # The visual filters are imported lazily inside create_quality_filter() so the heavy ML
 # dependencies (torch, ultralytics, transformers, ...) are only needed when enabled.
@@ -48,20 +45,64 @@ REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # CSV schema. Columns are only ever APPENDED (downstream readers index by name and
 # --append widens older files in place), never reordered or removed.
 CSV_FIELDNAMES = [
-    'id', 'name', 'city', 'video', 'video_url', 'time_of_day',
-    'start_time', 'end_time', 'region_code', 'channel_name', 'channel_url',
-    'published_at', 'country_code',
-    'duration_seconds', 'view_count', 'like_count', 'comment_count',
-    'thumbnail_url', 'latitude', 'longitude',
+    'id',
+    'name',
+    'city',
+    'video',
+    'video_url',
+    'time_of_day',
+    'start_time',
+    'end_time',
+    'region_code',
+    'channel_name',
+    'channel_url',
+    'published_at',
+    'country_code',
+    'duration_seconds',
+    'view_count',
+    'like_count',
+    'comment_count',
+    'thumbnail_url',
+    'latitude',
+    'longitude',
     # v0.2: content metadata + provenance (all from calls the crawler already makes)
-    'channel_id', 'definition', 'projection', 'default_audio_language', 'live_broadcast',
-    'time_of_day_source', 'country_code_source',
-    'search_profile', 'search_query', 'search_language', 'search_duration', 'search_rank',
-    'filter_backend', 'filter_score', 'run_id', 'frame_source',
-] + CONTRACT_FIELDS
+    'channel_id',
+    'definition',
+    'projection',
+    'default_audio_language',
+    'live_broadcast',
+    'time_of_day_source',
+    'country_code_source',
+    'search_profile',
+    'search_query',
+    'search_language',
+    'search_duration',
+    'search_rank',
+    'filter_backend',
+    'filter_score',
+    'run_id',
+    'frame_source',
+    *CONTRACT_FIELDS,
+]
 
 SEARCH_PAGE_SIZE = 50  # search.list maximum; a page costs 100 units whatever its size
 DETAIL_PARTS = 'snippet,contentDetails,statistics,recordingDetails'  # 1 unit per 50 ids
+
+
+API_RETRIES = 3  # exponential backoff by the client library: 5xx, 429, 403 rateLimitExceeded, network
+
+
+def is_quota_error(error: HttpError) -> bool:
+    return 'quotaExceeded' in str(error)
+
+
+def stops_the_run(error: HttpError) -> bool:
+    """Errors every later request would hit too: spent quota, or a key that is invalid or not allowed."""
+    text = str(error)
+    if re.search('rate_?limit_?exceeded', text, re.I):  # still throttled after the retries, but it will recover
+        return False
+    # An invalid or expired key is a 400 like any other bad request, so only its text identifies it.
+    return is_quota_error(error) or error.status_code in (401, 403) or bool(re.search('api[ _]key', text, re.I))
 
 
 class QuotaTracker:
@@ -110,34 +151,43 @@ class VisualFilterBroken(RuntimeError):
 @dataclass
 class Candidate:
     """One search result, with where it came from."""
+
     stream: SearchStream
     page: int
     rank: int
     video_id: str
-    snippet: Dict[str, Any]
+    snippet: dict[str, Any]
 
 
-def interleave(pages: List[List[Candidate]]) -> List[Candidate]:
+def interleave(pages: list[list[Candidate]]) -> list[Candidate]:
     """Round-robin by rank across pages: s1#1, s2#1, s1#2, s2#2, ... so that no single
     stream (language / duration bucket) gets priority within a sampling round."""
     out = []
     for i in range(max((len(p) for p in pages), default=0)):
-        for page in pages:
-            if i < len(page):
-                out.append(page[i])
+        out.extend(page[i] for page in pages if i < len(page))
     return out
 
 
 class YouTubeDiscovery:
     """Discovers YouTube videos for a city over one or more search streams."""
 
-    def __init__(self, api_key: Optional[str] = None, quota_tracker: Optional[QuotaTracker] = None,
-                 metadata_filter: Optional[MetadataFilter] = None, visual_filter=None,
-                 decision_log: Optional[DecisionLog] = None, sampling: str = 'balanced',
-                 max_pages: int = 10, definition: str = 'any', run_id: str = '',
-                 profile: str = '', youtube=None, max_consecutive_errors: int = 5,
-                 on_accept=None):
-        self.youtube = youtube if youtube is not None else build('youtube', 'v3', developerKey=api_key)
+    def __init__(
+        self,
+        api_key: str | None = None,
+        quota_tracker: QuotaTracker | None = None,
+        metadata_filter: MetadataFilter | None = None,
+        visual_filter=None,
+        decision_log: DecisionLog | None = None,
+        sampling: str = 'balanced',
+        max_pages: int = 10,
+        definition: str = 'any',
+        run_id: str = '',
+        profile: str = '',
+        youtube=None,
+        max_consecutive_errors: int = 5,
+        on_accept=None,
+    ):
+        self.youtube = youtube if youtube is not None else build_youtube(api_key)
         self.quota_tracker = quota_tracker or QuotaTracker()
         self.metadata_filter = metadata_filter
         self.visual_filter = visual_filter
@@ -150,43 +200,25 @@ class YouTubeDiscovery:
         self.max_consecutive_errors = max_consecutive_errors
         self.consecutive_visual_errors = 0
         # Stats from the most recent search_city() call (for the run summary/manifest).
-        self.last_stats: Dict[str, int] = {}
+        self.last_stats: dict[str, int] = {}
         self.on_accept = on_accept
         self.city_context = {}
         self.quota_stopped = False
         self.had_errors = False
 
-    def _execute_with_retry(self, request, what: str, max_retries: int = 3):
-        """Execute an API request, retrying transient (5xx / network) errors with
-        exponential backoff. quotaExceeded is never retried (it will not recover)."""
-        delay = 1.0
-        for attempt in range(max_retries + 1):
-            try:
-                return request.execute()
-            except HttpError as e:
-                if "quotaExceeded" in str(e):
-                    raise
-                status = getattr(getattr(e, 'resp', None), 'status', None)
-                if status in (500, 502, 503, 504) and attempt < max_retries:
-                    print(f"  Transient API error ({status}) on {what}; retry {attempt + 1}/{max_retries} in {delay:.0f}s")
-                    time.sleep(delay)
-                    delay *= 2
-                    continue
-                raise
-            except (TimeoutError, ConnectionError, OSError) as e:
-                if attempt < max_retries:
-                    print(f"  Network error on {what}: {e}; retry {attempt + 1}/{max_retries} in {delay:.0f}s")
-                    time.sleep(delay)
-                    delay *= 2
-                    continue
-                raise
-
     # --- search ---------------------------------------------------------------
 
-    def search_city(self, city: str, streams: List[SearchStream], max_results: int,
-                    published_after: str, published_before: Optional[str] = None,
-                    region_code: Optional[str] = None, seen_ids: Optional[set] = None,
-                    country_code: str = '') -> List[Dict[str, Any]]:
+    def search_city(
+        self,
+        city: str,
+        streams: list[SearchStream],
+        max_results: int,
+        published_after: str,
+        published_before: str | None = None,
+        region_code: str | None = None,
+        seen_ids: set | None = None,
+        country_code: str = '',
+    ) -> list[dict[str, Any]]:
         """Collect up to `max_results` accepted videos for one city.
 
         sampling='balanced': each round fetches one page from EVERY active stream and
@@ -199,14 +231,14 @@ class YouTubeDiscovery:
         examined, so candidates beyond the cap stay discoverable later.
         """
         seen = seen_ids if seen_ids is not None else set()
-        kept: List[Dict[str, Any]] = []
-        stats = {'pages': 0, 'examined': 0, 'kept': 0, 'rejected_metadata': 0,
-                 'rejected_visual': 0, 'errors': 0}
+        kept: list[dict[str, Any]] = []
+        stats = {'pages': 0, 'examined': 0, 'kept': 0, 'rejected_metadata': 0, 'rejected_visual': 0, 'errors': 0}
         self.last_stats = stats
         self.quota_stopped = False
         quota_stop = False
-        print(f"  Searching for {max_results} videos in {city} over {len(streams)} search stream(s) "
-              f"[{self.sampling}]...")
+        print(
+            f"  Searching for {max_results} videos in {city} over {len(streams)} search stream(s) [{self.sampling}]..."
+        )
 
         while len(kept) < max_results and stats['pages'] < self.max_pages and not quota_stop:
             active = [s for s in streams if not s.exhausted]
@@ -229,17 +261,16 @@ class YouTubeDiscovery:
                 else:
                     round_pages.append(page)
             if round_pages:
-                self._examine(interleave(round_pages), city, kept, max_results, seen, stats,
-                              region_code, country_code)
+                self._examine(interleave(round_pages), city, kept, max_results, seen, stats, region_code, country_code)
 
         stats['kept'] = len(kept)
         self.last_stats = stats
-        print(f"  Search complete: kept {len(kept)} of {stats['examined']} examined "
-              f"({stats['pages']} search page(s))")
+        print(f"  Search complete: kept {len(kept)} of {stats['examined']} examined ({stats['pages']} search page(s))")
         return kept
 
-    def _fetch_page(self, stream: SearchStream, published_after: str,
-                    published_before: Optional[str], region_code: Optional[str]) -> List[Candidate]:
+    def _fetch_page(
+        self, stream: SearchStream, published_after: str, published_before: str | None, region_code: str | None
+    ) -> list[Candidate]:
         params = {
             'q': stream.query,
             'part': 'id,snippet',
@@ -261,11 +292,9 @@ class YouTubeDiscovery:
         if stream.page_token:
             params['pageToken'] = stream.page_token
         try:
-            response = self._execute_with_retry(self.youtube.search().list(**params),
-                                                f"search {stream.label()}")
+            response = self.youtube.search().list(**params).execute(num_retries=API_RETRIES)
         except HttpError as e:
-            if "quotaExceeded" in str(e):
-                print(f"  QUOTA EXCEEDED on {stream.label()}. Wait for the daily reset or request more quota.")
+            if stops_the_run(e):
                 raise
             print(f"  Error searching {stream.label()}: {e}")
             self.had_errors = True
@@ -301,9 +330,17 @@ class YouTubeDiscovery:
             stream.page_token = token
         return candidates
 
-    def _examine(self, candidates: List[Candidate], city: str, kept: List[Dict[str, Any]],
-                 max_results: int, seen: set, stats: Dict[str, int],
-                 region_code: Optional[str], country_code: str) -> None:
+    def _examine(
+        self,
+        candidates: list[Candidate],
+        city: str,
+        kept: list[dict[str, Any]],
+        max_results: int,
+        seen: set,
+        stats: dict[str, int],
+        region_code: str | None,
+        country_code: str,
+    ) -> None:
         fresh, batch_ids = [], set()
         for c in candidates:
             if c.video_id in seen or c.video_id in batch_ids:
@@ -339,7 +376,8 @@ class YouTubeDiscovery:
                 stats['errors'] += 1
                 raise VisualFilterBroken(
                     f"{self.consecutive_visual_errors} visual checks in a row could not be completed; "
-                    f"last: {result.reason}")
+                    f"last: {result.reason}"
+                )
             if result.accepted:
                 video['filter_backend'] = self._backend_label()
                 video['filter_score'] = '' if result.score is None else result.score
@@ -364,10 +402,14 @@ class YouTubeDiscovery:
             self.consecutive_visual_errors = self.consecutive_visual_errors + 1 if result.error else 0
 
     def _breaker_tripped(self, result: FilterResult) -> bool:
-        return (result.error and result.stage == 'visual' and self.max_consecutive_errors > 0
-                and self.consecutive_visual_errors >= self.max_consecutive_errors)
+        return (
+            result.error
+            and result.stage == 'visual'
+            and self.max_consecutive_errors > 0
+            and self.consecutive_visual_errors >= self.max_consecutive_errors
+        )
 
-    def _judge(self, video: Dict[str, Any]) -> FilterResult:
+    def _judge(self, video: dict[str, Any]) -> FilterResult:
         result = FilterResult(True, 'none', 'no filters enabled')
         if self.metadata_filter:
             result = self.metadata_filter.check(video)
@@ -382,38 +424,52 @@ class YouTubeDiscovery:
             return getattr(self.visual_filter, 'backend', 'visual')
         return 'metadata' if self.metadata_filter else 'none'
 
-    def _log_decision(self, c: Candidate, video: Dict[str, Any], result: FilterResult,
-                      city: str, country_code: str) -> None:
+    def _log_decision(
+        self, c: Candidate, video: dict[str, Any], result: FilterResult, city: str, country_code: str
+    ) -> None:
         if not self.decision_log:
             return
         details = result.details
         visual = result.stage == 'visual'
-        self.decision_log.write({
-            **{key: video.get(key, '') for key in CONTRACT_FIELDS},
-            'run_id': self.run_id, 'city': city, 'country_code': country_code,
-            'profile': self.profile, 'search_query': c.stream.query,
-            'search_language': c.stream.language or '', 'search_duration': c.stream.duration,
-            'search_page': c.page, 'search_rank': c.rank, 'video_id': c.video_id,
-            'title': video['name'], 'channel_id': video['channel_id'],
-            'published_at': video['published_at'], 'duration_seconds': video['duration_seconds'],
-            'definition': video['definition'], 'projection': video['projection'],
-            'live_broadcast': video['live_broadcast'],
-            'default_audio_language': video['default_audio_language'],
-            'stage': result.stage,
-            'decision': 'error' if result.error else ('accept' if result.accepted else 'reject'),
-            'reason': result.reason, 'score': '' if result.score is None else result.score,
-            'backend': self.visual_filter.backend if (visual and self.visual_filter) else '',
-            'model': getattr(self.visual_filter, 'model_name', '') if visual else '',
-            'threshold': getattr(self.visual_filter, 'threshold', '') if visual else '',
-            'frame_timestamps': details.get('frame_timestamps', ''),
-            'frame_scores': details.get('frame_scores', ''),
-            'frame_brightness': details.get('frame_brightness', ''),
-            'time_of_day': video['time_of_day'],
-            'frame_source': details.get('frame_source', ''),
-        })
+        self.decision_log.write(
+            {
+                **{key: video.get(key, '') for key in CONTRACT_FIELDS},
+                'run_id': self.run_id,
+                'city': city,
+                'country_code': country_code,
+                'profile': self.profile,
+                'search_query': c.stream.query,
+                'search_language': c.stream.language or '',
+                'search_duration': c.stream.duration,
+                'search_page': c.page,
+                'search_rank': c.rank,
+                'video_id': c.video_id,
+                'title': video['name'],
+                'channel_id': video['channel_id'],
+                'published_at': video['published_at'],
+                'duration_seconds': video['duration_seconds'],
+                'definition': video['definition'],
+                'projection': video['projection'],
+                'live_broadcast': video['live_broadcast'],
+                'default_audio_language': video['default_audio_language'],
+                'stage': result.stage,
+                'decision': 'error' if result.error else ('accept' if result.accepted else 'reject'),
+                'reason': result.reason,
+                'score': '' if result.score is None else result.score,
+                'backend': self.visual_filter.backend if (visual and self.visual_filter) else '',
+                'model': getattr(self.visual_filter, 'model_name', '') if visual else '',
+                'threshold': getattr(self.visual_filter, 'threshold', '') if visual else '',
+                'frame_timestamps': details.get('frame_timestamps', ''),
+                'frame_scores': details.get('frame_scores', ''),
+                'frame_brightness': details.get('frame_brightness', ''),
+                'time_of_day': video['time_of_day'],
+                'frame_source': details.get('frame_source', ''),
+            }
+        )
 
-    def _build_video_data(self, c: Candidate, details: Dict[str, Any], city: str,
-                          region_code: Optional[str]) -> Dict[str, Any]:
+    def _build_video_data(
+        self, c: Candidate, details: dict[str, Any], city: str, region_code: str | None
+    ) -> dict[str, Any]:
         """Assemble a CSV row from a search result + its videos.list item.
 
         All fields come from parts already fetched (1 unit per 50 videos), so the
@@ -466,44 +522,50 @@ class YouTubeDiscovery:
             'search_duration': c.stream.duration,
             'search_rank': c.rank,
             'run_id': self.run_id,
-            **contract_values({
-                'city': city, 'country_code': region_code,
-                'run_id': self.run_id, 'discovered_at': utc_now(),
-                'recording_date': recording.get('recordingDate') or '',
-                'recording_date_source': 'uploader_metadata' if recording.get('recordingDate') else 'unknown',
-                'clip_start_seconds': 0,
-                'clip_end_seconds': self._iso_duration_seconds(duration_iso),
-                'sampling_strategy': self.sampling, 'search_order': 'relevance',
-            }),
+            **contract_values(
+                {
+                    'city': city,
+                    'country_code': region_code,
+                    'run_id': self.run_id,
+                    'discovered_at': utc_now(),
+                    'recording_date': recording.get('recordingDate') or '',
+                    'recording_date_source': 'uploader_metadata' if recording.get('recordingDate') else 'unknown',
+                    'clip_start_seconds': 0,
+                    'clip_end_seconds': self._iso_duration_seconds(duration_iso),
+                    'sampling_strategy': self.sampling,
+                    'search_order': 'relevance',
+                }
+            ),
             # Used by the metadata filter only; not CSV columns (dropped on write).
             'description': snippet.get('description', ''),
             'tags': snippet.get('tags') or [],
         }
 
-    def _get_video_details_batch(self, video_ids: List[str]) -> Dict[str, Dict[str, Any]]:
+    def _get_video_details_batch(self, video_ids: list[str]) -> dict[str, dict[str, Any]]:
         """Fetch details for many videos, 50 IDs per videos.list call.
 
         videos.list costs 1 quota unit regardless of how many IDs (or parts) are
         requested, so batching turns up to 50 single-video lookups into one.
         """
-        details: Dict[str, Dict[str, Any]] = {}
+        details: dict[str, dict[str, Any]] = {}
         for start in range(0, len(video_ids), 50):
-            chunk = video_ids[start:start + 50]
+            chunk = video_ids[start : start + 50]
             if not chunk:
                 continue
             try:
-                response = self._execute_with_retry(
-                    self.youtube.videos().list(part=DETAIL_PARTS, id=','.join(chunk)),
-                    'videos.list details')
+                request = self.youtube.videos().list(part=DETAIL_PARTS, id=','.join(chunk))
+                response = request.execute(num_retries=API_RETRIES)
                 self.quota_tracker.add_video_details_request()  # 1 unit per call
                 for item in response.get('items', []):
                     details[item['id']] = item
             except HttpError as e:
-                if "quotaExceeded" in str(e):
+                if stops_the_run(e):
                     raise  # stop the run instead of quietly continuing to spend quota
                 print(f"Error getting video details batch: {e}")
+                self.had_errors = True  # up to 50 candidates were never examined
             except Exception as e:
                 print(f"Error getting video details batch: {e}")
+                self.had_errors = True
         return details
 
     @staticmethod
@@ -524,47 +586,61 @@ class YouTubeDiscovery:
 
 # --- cities ---------------------------------------------------------------------
 
+
 @dataclass
 class CityEntry:
     name: str
-    country_code: Optional[str] = None   # from cities.txt ("City,CC")
-    local_name: Optional[str] = None     # from cities.txt ("City,CC,Local name")
-    admin1_code: Optional[str] = None
-    geonameid: Optional[int] = None
+    country_code: str | None = None  # from cities.txt ("City,CC")
+    local_name: str | None = None  # from cities.txt ("City,CC,Local name")
+    admin1_code: str | None = None
+    geonameid: int | None = None
 
 
 @dataclass
 class CityPlan:
     entry: CityEntry
-    country_code: str                     # resolved ISO2 or 'UNKNOWN'
-    country_code_source: str              # 'cities_file' | 'gazetteer' | 'none'
-    languages: List[Optional[str]]
-    streams: List[SearchStream]
-    geonameid: Optional[int] = None
-    latitude: Optional[float] = None
-    longitude: Optional[float] = None
+    country_code: str  # resolved ISO2 or 'UNKNOWN'
+    country_code_source: str  # 'cities_file' | 'gazetteer' | 'none'
+    languages: list[str | None]
+    streams: list[SearchStream]
+    geonameid: int | None = None
+    latitude: float | None = None
+    longitude: float | None = None
     ambiguous: bool = False
-    stats: Dict[str, int] = field(default_factory=dict)
+    stats: dict[str, int] = field(default_factory=dict)
     city_id: str = ''
     admin1_code: str = ''
 
 
-def load_cities(file_path: str) -> List[CityEntry]:
-    """Load cities from a text file: one `City`, `City,CC` or `City,CC,Local name` per
-    line ('#' comments). The local name is used in non-English search queries."""
+def load_cities(file_path: str) -> list[CityEntry]:
+    """Load cities from a CSV-style text file, one city per line ('#' starts a comment):
+
+        City[,CC[,Local name[,admin1 code[,GeoNames ID]]]]
+
+    Quote names that contain a comma ("Washington, D.C.",US). An empty CC or UNKNOWN leaves
+    the country to the gazetteer. The local name is used in non-English search queries.
+    """
     entries = []
     try:
-        with open(file_path, 'r', encoding='utf-8-sig') as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith('#'):
-                    continue
-                parts = [p.strip() for p in line.split(',')]
-                entries.append(CityEntry(name=parts[0],
-                                         country_code=(parts[1].upper() if len(parts) > 1 and parts[1] else None),
-                                         local_name=(parts[2] if len(parts) > 2 and parts[2] else None),
-                                         admin1_code=(parts[3] if len(parts) > 3 and parts[3] else None),
-                                         geonameid=(int(parts[4]) if len(parts) > 4 and parts[4] else None)))
+        with open(file_path, encoding='utf-8-sig', newline='') as f:
+            lines = [line.strip() for line in f if line.strip() and not line.lstrip().startswith('#')]
+        for line in lines:  # one at a time, so an unbalanced quote cannot swallow the following cities
+            try:
+                row = next(csv.reader([line], skipinitialspace=True, strict=True))
+            except csv.Error as e:
+                raise ValueError(f"line {line!r}: {e}") from e
+            name, cc, local, admin1, geo = (*(cell.strip() for cell in row), '', '', '', '')[:5]
+            if not name:
+                raise ValueError(f"no city name in line {line!r}")
+            entries.append(
+                CityEntry(
+                    name=name,
+                    country_code=cc.upper() if cc.upper() not in ('', 'UNKNOWN') else None,
+                    local_name=local or None,
+                    admin1_code=admin1 or None,
+                    geonameid=int(geo) if geo else None,
+                )
+            )
     except FileNotFoundError:
         print(f"Error: Cities file not found at {file_path}")
         sys.exit(1)
@@ -574,11 +650,17 @@ def load_cities(file_path: str) -> List[CityEntry]:
     return entries
 
 
-def plan_city(entry: CityEntry, gazetteer: Gazetteer, profile, language_spec: str,
-              durations: List[str], all_terms: bool) -> CityPlan:
+def plan_city(
+    entry: CityEntry, gazetteer: Gazetteer, profile, language_spec: str, durations: list[str], all_terms: bool
+) -> CityPlan:
     """Resolve a city's country/language and build its search streams."""
-    city_info = gazetteer.resolve_city(entry.name, entry.country_code,
-                                      entry.admin1_code, entry.geonameid)
+    if entry.country_code and gazetteer.available:
+        # YouTube rejects every search with an unknown regionCode, so catch 'UK' or 'FRANCE' here.
+        iso2 = gazetteer.country_code(entry.country_code)
+        if not iso2:
+            raise ValueError(f"unknown country code '{entry.country_code}' for city '{entry.name}'")
+        entry = replace(entry, country_code=iso2)
+    city_info = gazetteer.resolve_city(entry.name, entry.country_code, entry.admin1_code, entry.geonameid)
     if entry.country_code:
         cc, source = entry.country_code, 'cities_file'
     elif city_info:
@@ -588,19 +670,26 @@ def plan_city(entry: CityEntry, gazetteer: Gazetteer, profile, language_spec: st
     country = gazetteer.country(cc) if cc != 'UNKNOWN' else None
     country_languages = [country.primary_language] if country and country.primary_language else []
     languages = resolve_languages(language_spec, profile, country_languages)
-    streams = build_streams(profile, entry.name, languages, durations, all_terms=all_terms,
-                            local_name=entry.local_name)
+    streams = build_streams(profile, entry.name, languages, durations, all_terms=all_terms, local_name=entry.local_name)
     geo = entry.geonameid or (city_info.geonameid if city_info and not city_info.ambiguous else None)
     admin = entry.admin1_code or (city_info.admin1_code if city_info and not city_info.ambiguous else '')
-    return CityPlan(entry=entry, country_code=cc, country_code_source=source, languages=languages,
-                    streams=streams, geonameid=city_info.geonameid if city_info else None,
-                    latitude=city_info.latitude if city_info else None,
-                    longitude=city_info.longitude if city_info else None,
-                    ambiguous=bool(city_info and city_info.ambiguous),
-                    city_id=city_identity(entry.name, cc, admin, geo), admin1_code=admin)
+    return CityPlan(
+        entry=entry,
+        country_code=cc,
+        country_code_source=source,
+        languages=languages,
+        streams=streams,
+        geonameid=city_info.geonameid if city_info else None,
+        latitude=city_info.latitude if city_info else None,
+        longitude=city_info.longitude if city_info else None,
+        ambiguous=bool(city_info and city_info.ambiguous),
+        city_id=city_identity(entry.name, cc, admin, geo),
+        admin1_code=admin,
+    )
 
 
 # --- CSV I/O --------------------------------------------------------------------
+
 
 def convert_date_to_iso(since_date: str) -> str:
     """Convert YYYY-MM-DD date to ISO 8601 format for YouTube API."""
@@ -612,7 +701,7 @@ def convert_date_to_iso(since_date: str) -> str:
         sys.exit(1)
 
 
-def load_seen_ids(paths: List[str]) -> set:
+def load_seen_ids(paths: list[str]) -> set:
     """Load video IDs from existing discovery CSV(s) so a new crawl can skip them
     (cross-run dedup — avoids re-spending search/detail quota on known videos)."""
     seen = set()
@@ -620,7 +709,7 @@ def load_seen_ids(paths: List[str]) -> set:
         try:
             # utf-8-sig transparently strips a BOM (else the first column would be
             # keyed '﻿id' and every id would be missed).
-            with open(path, 'r', newline='', encoding='utf-8-sig') as f:
+            with open(path, newline='', encoding='utf-8-sig') as f:
                 reader = csv.DictReader(f)
                 for row in reader:
                     video_id = (row.get('id') or '').strip()
@@ -631,6 +720,13 @@ def load_seen_ids(paths: List[str]) -> set:
         except Exception as e:
             print(f"Warning: could not read '{path}': {e}")
     return seen
+
+
+def numbered_siblings(output_path: str) -> list[str]:
+    """Existing files that `get_unique_filename` named after `output_path` (d.csv -> d_1.csv, d_2.csv)."""
+    stem, ext = os.path.splitext(output_path)
+    numbered = re.compile(re.escape(os.path.basename(stem)) + r'_\d+' + re.escape(ext))
+    return [p for p in glob.glob(f'{glob.escape(stem)}_*{glob.escape(ext)}') if numbered.fullmatch(os.path.basename(p))]
 
 
 def get_unique_filename(output_path: str) -> str:
@@ -647,7 +743,7 @@ def get_unique_filename(output_path: str) -> str:
         counter += 1
 
 
-def save_to_csv(videos: List[Dict[str, Any]], output_path: str, append: bool = False) -> str:
+def save_to_csv(videos: list[dict[str, Any]], output_path: str, append: bool = False) -> str:
     """Save video data to CSV.
 
     Default: write to a unique, non-conflicting filename.
@@ -666,7 +762,7 @@ def save_to_csv(videos: List[Dict[str, Any]], output_path: str, append: bool = F
         if has_content:
             # Appending rows with a different column set than the existing header
             # would produce a ragged, misaligned CSV, so the header must match.
-            with open(output_path, 'r', newline='', encoding='utf-8-sig') as existing:
+            with open(output_path, newline='', encoding='utf-8-sig') as existing:
                 existing_header = next(csv.reader(existing), [])
             if existing_header != CSV_FIELDNAMES:
                 # Columns are only ever APPENDED to CSV_FIELDNAMES, so a file written
@@ -675,14 +771,18 @@ def save_to_csv(videos: List[Dict[str, Any]], output_path: str, append: bool = F
                 # append, instead of silently diverting the run to a new file (which
                 # left the target file never growing and the diverted IDs outside the
                 # next run's dedup set, re-spending quota on the same videos).
-                if existing_header and existing_header == CSV_FIELDNAMES[:len(existing_header)]:
+                if existing_header and existing_header == CSV_FIELDNAMES[: len(existing_header)]:
                     _upgrade_csv_schema(output_path)
-                    print(f"Note: upgraded '{output_path}' from {len(existing_header)} to "
-                          f"{len(CSV_FIELDNAMES)} columns before appending.")
+                    print(
+                        f"Note: upgraded '{output_path}' from {len(existing_header)} to "
+                        f"{len(CSV_FIELDNAMES)} columns before appending."
+                    )
                 else:
                     fallback = get_unique_filename(output_path)
-                    print(f"Warning: '{output_path}' has an incompatible CSV header; "
-                          f"writing to '{fallback}' instead of appending.")
+                    print(
+                        f"Warning: '{output_path}' has an incompatible CSV header; "
+                        f"writing to '{fallback}' instead of appending."
+                    )
                     return _write_rows(fallback, videos, write_header=True, mode='w')
         return _write_rows(output_path, videos, write_header=not has_content, mode='a')
 
@@ -696,7 +796,7 @@ def _upgrade_csv_schema(path: str) -> None:
     temporary file and is swapped in with os.replace, so an interrupted upgrade cannot
     leave the original truncated.
     """
-    with open(path, 'r', newline='', encoding='utf-8-sig') as f:
+    with open(path, newline='', encoding='utf-8-sig') as f:
         rows = list(csv.DictReader(f))
     tmp = path + '.upgrading'
     with open(tmp, 'w', newline='', encoding='utf-8') as f:
@@ -707,7 +807,7 @@ def _upgrade_csv_schema(path: str) -> None:
     os.replace(tmp, path)
 
 
-def _write_rows(path: str, videos: List[Dict[str, Any]], write_header: bool, mode: str) -> str:
+def _write_rows(path: str, videos: list[dict[str, Any]], write_header: bool, mode: str) -> str:
     """Write video rows to a CSV, dropping any fields not in the schema."""
     with open(path, mode, newline='', encoding='utf-8') as csvfile:
         writer = csv.DictWriter(csvfile, fieldnames=CSV_FIELDNAMES, extrasaction='ignore')
@@ -721,20 +821,23 @@ def _write_rows(path: str, videos: List[Dict[str, Any]], write_header: bool, mod
 
 # --- filters --------------------------------------------------------------------
 
+
 def create_quality_filter(filter_type: str, **kwargs):
     """Create a visual (stage-2) filter. Imports are lazy so the crawler runs with only
     the core dependencies when visual filtering is not requested."""
     if filter_type == "yolo":
         from video_quality_filter_yolo import VideoQualityFilter
+
         return VideoQualityFilter(**kwargs)
     elif filter_type == "internvl3":
         from video_quality_filter_internvl3 import VideoQualityFilterInternVL3
+
         return VideoQualityFilterInternVL3(**kwargs)
     else:
         raise ValueError(f"Unknown filter type: {filter_type}. Choose 'yolo' or 'internvl3'.")
 
 
-def parse_choice_list(raw: str, valid: Tuple[str, ...], flag: str) -> List[str]:
+def parse_choice_list(raw: str, valid: tuple[str, ...], flag: str) -> list[str]:
     values = [v.strip() for v in raw.split(',') if v.strip()]
     bad = [v for v in values if v not in valid]
     if bad or not values:
@@ -747,72 +850,175 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description='PedX Crawler - discover YouTube road-user videos by city')
     parser.add_argument('--api-key', help='YouTube API key')
     parser.add_argument('--api-key-file', help='Path to file containing YouTube API key')
-    parser.add_argument('--cities-file', default='data/cities.txt',
-                        help='Cities file: one "City", "City,CC" or "City,CC,Local name" per line')
+    parser.add_argument(
+        '--cities-file',
+        default='data/cities.txt',
+        help='Cities file: one "City", "City,CC" or "City,CC,Local name" per line',
+    )
     parser.add_argument('--output', default='data/outputs/discovery.csv', help='Output CSV file path')
-    parser.add_argument('--append', action='store_true', help='Append to --output instead of writing a new numbered file')
-    parser.add_argument('--exclude-existing', action='append', metavar='CSV', default=None,
-                        help='Skip video IDs already present in this discovery CSV (repeatable) to avoid re-spending quota')
-    parser.add_argument('--runs-dir', default=None,
-                        help='Where run provenance (manifest.json, decisions.csv) goes (default: <output dir>/runs)')
-    parser.add_argument('--max-results', type=int, default=None, help='Maximum results per city (deprecated, use --per-city)')
-    parser.add_argument('--per-city', type=int, default=None, help='Target number of accepted videos per city (default 50)')
+    parser.add_argument(
+        '--append', action='store_true', help='Append to --output instead of writing a new numbered file'
+    )
+    parser.add_argument(
+        '--exclude-existing',
+        action='append',
+        metavar='CSV',
+        default=None,
+        help='Skip video IDs already present in this discovery CSV (repeatable) to avoid re-spending quota',
+    )
+    parser.add_argument(
+        '--runs-dir',
+        default=None,
+        help='Where run provenance (manifest.json, decisions.csv) goes (default: <output dir>/runs)',
+    )
+    parser.add_argument(
+        '--max-results', type=int, default=None, help='Maximum results per city (deprecated, use --per-city)'
+    )
+    parser.add_argument(
+        '--per-city', type=int, default=None, help='Target number of accepted videos per city (default 50)'
+    )
     parser.add_argument('--since', default='2020-01-01', help='Only videos published after this date (YYYY-MM-DD)')
-    parser.add_argument('--until', default=None, help='Only videos published before this date (YYYY-MM-DD); fixes the window for reproducible crawls')
+    parser.add_argument(
+        '--until',
+        default=None,
+        help='Only videos published before this date (YYYY-MM-DD); fixes the window for reproducible crawls',
+    )
     parser.add_argument('--quota-limit', type=int, default=10000, help='Daily quota limit (default: 10000)')
-    parser.add_argument('--dry-run', action='store_true', help='Print the plan + quota estimate and exit without any API calls')
+    parser.add_argument(
+        '--dry-run', action='store_true', help='Print the plan + quota estimate and exit without any API calls'
+    )
     parser.add_argument('--verbose', '-v', action='store_true', help='Enable verbose output')
 
     search = parser.add_argument_group('search')
-    search.add_argument('--profile', choices=sorted(PROFILES), default='dashcam',
-                        help='What to search for (default: dashcam, matching the curated PedX-Insight dataset)')
-    search.add_argument('--languages', default='auto',
-                        help="Query languages: 'auto' (country's language + English), 'none' (English, no relevanceLanguage), or codes like 'ja,en'")
-    search.add_argument('--video-duration', default=None,
-                        help="YouTube videoDuration filter(s), comma-separated from any,short,medium,long (default: profile's)")
-    search.add_argument('--definition', choices=VALID_DEFINITIONS, default=None,
-                        help="YouTube videoDefinition filter (default: profile's; 'high' = HD only)")
-    search.add_argument('--sampling', choices=['balanced', 'greedy'], default='balanced',
-                        help='balanced: every search stream contributes each round (>= 1 page per stream); greedy: stop as soon as the target is met (cheapest)')
-    search.add_argument('--max-pages-per-city', type=int, default=10, help='Search pages (100 units each) allowed per city (default: 10)')
-    search.add_argument('--use-multiple-search', action='store_true', help='Use every query template of the profile, not just the first per language')
+    search.add_argument(
+        '--profile',
+        choices=sorted(PROFILES),
+        default='dashcam',
+        help='What to search for (default: dashcam, matching the curated PedX-Insight dataset)',
+    )
+    search.add_argument(
+        '--languages',
+        default='auto',
+        help="Query languages: 'auto' (country's language + English), 'none' (English, no relevanceLanguage), or codes like 'ja,en'",
+    )
+    search.add_argument(
+        '--video-duration',
+        default=None,
+        help="YouTube videoDuration filter(s), comma-separated from any,short,medium,long (default: profile's)",
+    )
+    search.add_argument(
+        '--definition',
+        choices=VALID_DEFINITIONS,
+        default=None,
+        help="YouTube videoDefinition filter (default: profile's; 'high' = HD only)",
+    )
+    search.add_argument(
+        '--sampling',
+        choices=['balanced', 'greedy'],
+        default='balanced',
+        help='balanced: every search stream contributes each round (>= 1 page per stream); greedy: stop as soon as the target is met (cheapest)',
+    )
+    search.add_argument(
+        '--max-pages-per-city',
+        type=int,
+        default=10,
+        help='Search pages (100 units each) allowed per city (default: 10)',
+    )
+    search.add_argument(
+        '--use-multiple-search',
+        action='store_true',
+        help='Use every query template of the profile, not just the first per language',
+    )
 
     meta = parser.add_argument_group('metadata filter (stage 1, always on)')
     meta.add_argument('--no-metadata-filter', action='store_true', help='Disable stage 1 (raw crawl)')
     meta.add_argument('--min-duration', type=int, default=None, help="Minimum duration in seconds (default: profile's)")
-    meta.add_argument('--max-duration', type=int, default=None, help="Maximum duration in seconds, 0 = no limit (default: profile's)")
-    meta.add_argument('--max-upload-months', type=int, default=None,
-                      help='Reject videos older than N months before --until/run start (default: off; prefer --since)')
-    meta.add_argument('--require-title-keywords', action='store_true',
-                      help="Also require one of the profile's (multilingual) keywords in the title or tags")
+    meta.add_argument(
+        '--max-duration', type=int, default=None, help="Maximum duration in seconds, 0 = no limit (default: profile's)"
+    )
+    meta.add_argument(
+        '--max-upload-months',
+        type=int,
+        default=None,
+        help='Reject videos older than N months before --until/run start (default: off; prefer --since)',
+    )
+    meta.add_argument(
+        '--require-title-keywords',
+        action='store_true',
+        help="Also require one of the profile's (multilingual) keywords in the title or tags",
+    )
 
     visual = parser.add_argument_group('visual filter (stage 2)')
-    visual.add_argument('--filter', choices=['none', 'yolo', 'internvl3'], default=None,
-                        help="Visual filter backend; overrides --enable-quality-filter/--filter-type")
-    visual.add_argument('--filter-type', choices=['yolo', 'internvl3'], default='yolo', help='Legacy: backend for --enable-quality-filter')
+    visual.add_argument(
+        '--filter',
+        choices=['none', 'yolo', 'internvl3'],
+        default=None,
+        help="Visual filter backend; overrides --enable-quality-filter/--filter-type",
+    )
+    visual.add_argument(
+        '--filter-type',
+        choices=['yolo', 'internvl3'],
+        default='yolo',
+        help='Legacy: backend for --enable-quality-filter',
+    )
     visual.add_argument('--enable-quality-filter', action='store_true', help='Legacy: enable the visual filter')
-    visual.add_argument('--threshold', type=float, default=None, help='Acceptance threshold on the mean frame score (default 0.5)')
-    visual.add_argument('--frames', type=int, default=5, help='Frames sampled evenly across each video (default: 5; stream source only)')
-    visual.add_argument('--frame-source', choices=['auto', 'stream', 'thumbnails'], default='auto',
-                        help="Where frames come from: 'stream' = full-resolution frames spread across the video (needs cookies or a PO-token plugin), "
-                             "'thumbnails' = YouTube's 3 public 320x180 auto-generated frames (no token needed), 'auto' = stream, falling back to thumbnails once YouTube refuses it (default)")
-    visual.add_argument('--require-person', action='store_true',
-                        help='YOLO: also require a person in a street-scene frame (off by default: it rejected 64%% of curated videos)')
+    visual.add_argument(
+        '--threshold', type=float, default=None, help='Acceptance threshold on the mean frame score (default 0.5)'
+    )
+    visual.add_argument(
+        '--frames', type=int, default=5, help='Frames sampled evenly across each video (default: 5; stream source only)'
+    )
+    visual.add_argument(
+        '--frame-source',
+        choices=['thumbnails', 'stream', 'auto'],
+        default='thumbnails',
+        help="Where frames come from: 'thumbnails' = YouTube's 3 public 320x180 auto-generated frames (default; validated, "
+        "same evidence for every video), 'stream' = 720p frames spread across the video (~7 s per video; YouTube limits "
+        "guest sessions to about 300 videos per hour), 'auto' = stream until it becomes unavailable, then thumbnails",
+    )
+    visual.add_argument(
+        '--require-person',
+        action='store_true',
+        help='YOLO: also require a person in a street-scene frame (off by default: it rejected 64%% of curated videos)',
+    )
     visual.add_argument('--yolo-model', default='yolo26n.pt', help='Ultralytics YOLO checkpoint (default: yolo26n.pt)')
     visual.add_argument('--yolo-conf', type=float, default=0.25, help='YOLO detection confidence (default: 0.25)')
-    visual.add_argument('--internvl3-model', default='OpenGVLab/InternVL3-8B-hf', help='InternVL3 -hf checkpoint (default: OpenGVLab/InternVL3-8B-hf)')
-    visual.add_argument('--device', default='auto', choices=['auto', 'cpu', 'cuda', 'mps'], help='Device for InternVL3 (default: auto)')
-    visual.add_argument('--max-consecutive-errors', type=int, default=5,
-                        help='Abort the run after N visual checks in a row could not be completed (0 = never; default 5)')
+    visual.add_argument(
+        '--internvl3-model',
+        default='OpenGVLab/InternVL3-8B-hf',
+        help='InternVL3 -hf checkpoint (default: OpenGVLab/InternVL3-8B-hf)',
+    )
+    visual.add_argument(
+        '--device', default='auto', choices=['auto', 'cpu', 'cuda', 'mps'], help='Device for InternVL3 (default: auto)'
+    )
+    visual.add_argument(
+        '--max-consecutive-errors',
+        type=int,
+        default=5,
+        help='Abort the run after N visual checks in a row could not be completed (0 = never; default 5)',
+    )
     visual.add_argument('--ytdlp-cookies', default=None, help='cookies.txt passed to yt-dlp for frame sampling')
-    visual.add_argument('--ytdlp-js-runtime', default='auto', help="JS runtime for yt-dlp ('auto' = deno or node if installed, 'none' to disable)")
+    visual.add_argument(
+        '--ytdlp-js-runtime',
+        default='auto',
+        help="JS runtime for yt-dlp ('auto' = deno or node if installed, 'none' to disable)",
+    )
     visual.add_argument('--temp-dir', default='tmp', help='Directory for temporary clips/frames (default: tmp)')
     return parser
 
 
-def print_plan(plans: List[CityPlan], args, profile, sampling: str, max_pages: int,
-               definition: str, durations: List[str], metadata_desc: str, filter_desc: str,
-               per_city: int) -> None:
+def print_plan(
+    plans: list[CityPlan],
+    args,
+    profile,
+    sampling: str,
+    max_pages: int,
+    definition: str,
+    durations: list[str],
+    metadata_desc: str,
+    filter_desc: str,
+    per_city: int,
+) -> None:
     print(f"Profile: {profile.name} - {profile.description}")
     print(f"Published: after {args.since}" + (f", before {args.until}" if args.until else " (no end date)"))
     print(f"YouTube filters: videoDuration={','.join(durations)}, videoDefinition={definition}")
@@ -825,24 +1031,57 @@ def print_plan(plans: List[CityPlan], args, profile, sampling: str, max_pages: i
         min_pages = 1 if sampling == 'greedy' else min(n, max_pages)
         total_min += min_pages * 100
         total_max += max_pages * 100
-        note = ' (AMBIGUOUS name - add the country code)' if plan.ambiguous else ''
-        langs = ','.join(l or '-' for l in plan.languages)
-        print(f"  {plan.entry.name} [{plan.country_code} via {plan.country_code_source}{note}; "
-              f"languages {langs}; {n} stream(s)]")
+        note = ' (AMBIGUOUS name - add an admin1 code or GeoNames ID)' if plan.ambiguous else ''
+        langs = ','.join(lang or '-' for lang in plan.languages)
+        print(
+            f"  {plan.entry.name} [{plan.country_code} via {plan.country_code_source}{note}; "
+            f"languages {langs}; {n} stream(s)]"
+        )
         for s in plan.streams:
             print(f"      {s.label()}")
-    print(f"Estimated search quota: {total_min:,} - {total_max:,} units "
-          f"(+ ~1 unit per 50 candidates for batched detail lookups)")
+    print(
+        f"Estimated search quota: {total_min:,} - {total_max:,} units "
+        f"(+ ~1 unit per 50 candidates for batched detail lookups)"
+    )
+
+
+def validate_args(parser: argparse.ArgumentParser, args, profile) -> None:
+    """Reject values that would otherwise spend quota on a run that cannot return anything useful."""
+    for flag in ('per_city', 'max_results', 'max_pages_per_city', 'frames'):
+        value = getattr(args, flag)
+        if value is not None and value < 1:
+            parser.error(f"--{flag.replace('_', '-')} must be at least 1 (got {value})")
+    for flag in ('threshold', 'yolo_conf'):
+        value = getattr(args, flag)
+        if value is not None and not 0 <= value <= 1:
+            parser.error(f"--{flag.replace('_', '-')} must be between 0 and 1 (got {value})")
+    if args.until and convert_date_to_iso(args.since) >= convert_date_to_iso(args.until):
+        parser.error(f"--since ({args.since}) must be before --until ({args.until})")
+    if args.min_duration and args.max_duration and args.min_duration > args.max_duration:
+        parser.error(f"--min-duration ({args.min_duration}) exceeds --max-duration ({args.max_duration})")
+    if args.languages.strip() not in ('auto', 'none'):
+        codes = [c.strip() for c in args.languages.split(',') if c.strip()]
+        unknown = [c for c in codes if not profile.templates(c)]
+        if unknown:
+            parser.error(
+                f"--languages: the {profile.name} profile has no query templates for {', '.join(unknown)}; "
+                f"available: {', '.join(sorted(profile.terms))}"
+            )
 
 
 def main():
     """Main entry point."""
-    args = build_parser().parse_args()
+    parser = build_parser()
+    args = parser.parse_args()
     load_dotenv()
 
     profile = PROFILES[args.profile]
-    durations = (parse_choice_list(args.video_duration, VALID_DURATIONS, '--video-duration')
-                 if args.video_duration else list(profile.video_durations))
+    validate_args(parser, args, profile)
+    durations = (
+        parse_choice_list(args.video_duration, VALID_DURATIONS, '--video-duration')
+        if args.video_duration
+        else list(profile.video_durations)
+    )
     definition = args.definition or profile.definition
     min_duration = profile.min_duration if args.min_duration is None else args.min_duration
     max_duration = profile.max_duration if args.max_duration is None else (args.max_duration or None)
@@ -868,24 +1107,48 @@ def main():
 
     gazetteer = Gazetteer()
     if not gazetteer.available:
-        print("Warning: geonamescache is not installed; cities without a country code stay "
-              "UNKNOWN and queries are English-only. Install it with: pip install geonamescache")
-    plans = [plan_city(entry, gazetteer, profile, args.languages, durations, args.use_multiple_search)
-             for entry in load_cities(args.cities_file)]
+        print(
+            "Warning: geonamescache is not installed; cities without a country code stay "
+            "UNKNOWN and queries are English-only. Install it with: pip install geonamescache"
+        )
+    try:
+        plans = [
+            plan_city(entry, gazetteer, profile, args.languages, durations, args.use_multiple_search)
+            for entry in load_cities(args.cities_file)
+        ]
+    except ValueError as e:
+        print(f"Error in {args.cities_file}: {e}")
+        sys.exit(1)
 
     negative = COMMON_NEGATIVE_KEYWORDS + profile.negative_keywords
-    metadata_desc = ('disabled' if args.no_metadata_filter else
-                     f"{min_duration}s - {max_duration or 'no limit'}{'s' if max_duration else ''}, "
-                     f"{len(negative)} blocked keywords, title-keyword gate "
-                     f"{'on' if args.require_title_keywords else 'off'}"
-                     + (f", max age {args.max_upload_months} months" if args.max_upload_months else ''))
-    filter_desc = (f"{filter_type} (threshold {threshold}, frame source {args.frame_source}, up to {args.frames} stream frames)"
-                   if enable_filter else 'disabled')
+    metadata_desc = (
+        'disabled'
+        if args.no_metadata_filter
+        else f"{min_duration}s - {max_duration or 'no limit'}{'s' if max_duration else ''}, "
+        f"{len(negative)} blocked keywords, title-keyword gate "
+        f"{'on' if args.require_title_keywords else 'off'}"
+        + (f", max age {args.max_upload_months} months" if args.max_upload_months else '')
+    )
+    filter_desc = (
+        f"{filter_type} (threshold {threshold}, frame source {args.frame_source}, up to {args.frames} stream frames)"
+        if enable_filter
+        else 'disabled'
+    )
 
     if args.dry_run:
         print("=== DRY RUN (no API calls, no quota spent) ===")
-        print_plan(plans, args, profile, args.sampling, args.max_pages_per_city, definition,
-                   durations, metadata_desc, filter_desc, per_city)
+        print_plan(
+            plans,
+            args,
+            profile,
+            args.sampling,
+            args.max_pages_per_city,
+            definition,
+            durations,
+            metadata_desc,
+            filter_desc,
+            per_city,
+        )
         print(f"Output: {args.output}{' (append)' if args.append else ''}")
         return
 
@@ -894,7 +1157,7 @@ def main():
         api_key = args.api_key
     elif args.api_key_file:
         try:
-            with open(args.api_key_file, 'r') as f:
+            with open(args.api_key_file) as f:
                 api_key = f.read().strip()
         except FileNotFoundError:
             print(f"Error: API key file not found at {args.api_key_file}")
@@ -902,27 +1165,42 @@ def main():
     else:
         api_key = os.getenv('YOUTUBE_API_KEY')
     if not api_key:
-        print("Error: YouTube API key not provided. Use --api-key, --api-key-file, or set YOUTUBE_API_KEY environment variable.")
+        print(
+            "Error: YouTube API key not provided. Use --api-key, --api-key-file, or set YOUTUBE_API_KEY environment variable."
+        )
         sys.exit(1)
 
     run_id = new_run_id()
-    started = datetime.now(timezone.utc)
-    reference_date = (datetime.strptime(args.until, '%Y-%m-%d').replace(tzinfo=timezone.utc)
-                      if args.until else started)
+    started = datetime.now(UTC)
+    reference_date = datetime.strptime(args.until, '%Y-%m-%d').replace(tzinfo=UTC) if args.until else started
 
-    metadata_filter = None if args.no_metadata_filter else MetadataFilter(
-        min_duration=min_duration, max_duration=max_duration, negative_keywords=negative,
-        required_keywords=profile.title_keywords if args.require_title_keywords else None,
-        max_upload_months=args.max_upload_months, reference_date=reference_date)
+    metadata_filter = (
+        None
+        if args.no_metadata_filter
+        else MetadataFilter(
+            min_duration=min_duration,
+            max_duration=max_duration,
+            negative_keywords=negative,
+            required_keywords=profile.title_keywords if args.require_title_keywords else None,
+            max_upload_months=args.max_upload_months,
+            reference_date=reference_date,
+        )
+    )
 
     visual_filter = None
     if enable_filter:
-        filter_kwargs = {'threshold': threshold, 'temp_dir': args.temp_dir, 'n_frames': args.frames,
-                         'cookies_file': args.ytdlp_cookies, 'frame_source': args.frame_source,
-                         'js_runtime': None if args.ytdlp_js_runtime == 'none' else args.ytdlp_js_runtime}
+        filter_kwargs = {
+            'threshold': threshold,
+            'temp_dir': args.temp_dir,
+            'n_frames': args.frames,
+            'cookies_file': args.ytdlp_cookies,
+            'frame_source': args.frame_source,
+            'js_runtime': None if args.ytdlp_js_runtime == 'none' else args.ytdlp_js_runtime,
+        }
         if filter_type == 'yolo':
-            filter_kwargs.update(yolo_model_path=args.yolo_model, conf=args.yolo_conf,
-                                 require_person=args.require_person)
+            filter_kwargs.update(
+                yolo_model_path=args.yolo_model, conf=args.yolo_conf, require_person=args.require_person
+            )
         else:
             filter_kwargs.update(model_name=args.internvl3_model, device=args.device)
         try:
@@ -941,26 +1219,38 @@ def main():
     manifest_path = os.path.join(run_dir, 'manifest.json')
     decision_log = DecisionLog(decisions_path)
 
-    packages = ['google-api-python-client', 'geonamescache', 'yt-dlp', 'ultralytics',
-                'transformers', 'torch', 'Pillow']
-    manifest: Dict[str, Any] = {
-        'run_id': run_id, 'status': 'running', 'started_utc': utc_now(), 'finished_utc': None,
+    packages = ['google-api-python-client', 'geonamescache', 'yt-dlp', 'ultralytics', 'transformers', 'torch', 'Pillow']
+    manifest: dict[str, Any] = {
+        'run_id': run_id,
+        'status': 'running',
+        'started_utc': utc_now(),
+        'finished_utc': None,
         'argv': redact_argv(sys.argv[1:]),
         'parameters': {
-            'profile': profile.name, 'languages': args.languages, 'video_durations': durations,
-            'definition': definition, 'sampling': args.sampling,
-            'max_pages_per_city': args.max_pages_per_city, 'all_terms': args.use_multiple_search,
-            'published_after': since_date_iso, 'published_before': until_date_iso,
-            'per_city': per_city, 'metadata_filter': metadata_desc,
+            'profile': profile.name,
+            'languages': args.languages,
+            'video_durations': durations,
+            'definition': definition,
+            'sampling': args.sampling,
+            'max_pages_per_city': args.max_pages_per_city,
+            'all_terms': args.use_multiple_search,
+            'published_after': since_date_iso,
+            'published_before': until_date_iso,
+            'per_city': per_city,
+            'metadata_filter': metadata_desc,
             'negative_keywords': list(negative) if metadata_filter else [],
             'visual_filter': filter_type if visual_filter else None,
             'visual_model': getattr(visual_filter, 'model_name', None),
-            'threshold': threshold if visual_filter else None, 'frames': args.frames if visual_filter else None,
+            'threshold': threshold if visual_filter else None,
+            'frames': args.frames if visual_filter else None,
             'frame_source': args.frame_source if visual_filter else None,
             'quota_limit': args.quota_limit,
         },
         'environment': environment_info(REPO_DIR, packages),
-        'output_csv': None, 'decisions_csv': decisions_path, 'cities': [], 'quota_used': 0,
+        'output_csv': None,
+        'decisions_csv': decisions_path,
+        'cities': [],
+        'quota_used': 0,
     }
     write_manifest(manifest_path, manifest)
     print(f"Run {run_id}: provenance in {run_dir}")
@@ -972,53 +1262,88 @@ def main():
     manifest['output_csv'] = actual_output_path
     write_manifest(manifest_path, manifest)
     exclude_paths = list(args.exclude_existing or [])
-    if args.append and os.path.exists(args.output):
-        exclude_paths.append(actual_output_path)  # appending is idempotent
+    if args.append:
+        exclude_paths.append(args.output)
+        if actual_output_path != args.output:  # diverted: earlier runs were diverted to a sibling, too
+            exclude_paths += numbered_siblings(args.output)
     global_seen = load_seen_ids(exclude_paths)
     if global_seen:
         print(f"Excluding {len(global_seen):,} already-known video ID(s) from prior CSV(s)")
 
     if args.verbose:
-        print_plan(plans, args, profile, args.sampling, args.max_pages_per_city, definition,
-                   durations, metadata_desc, filter_desc, per_city)
+        print_plan(
+            plans,
+            args,
+            profile,
+            args.sampling,
+            args.max_pages_per_city,
+            definition,
+            durations,
+            metadata_desc,
+            filter_desc,
+            per_city,
+        )
 
-    all_videos: List[Dict[str, Any]] = []
+    all_videos: list[dict[str, Any]] = []
 
     def checkpoint_accept(video):
         _write_rows(actual_output_path, [video], write_header=False, mode='a')
         all_videos.append(video)
 
     quota_tracker = QuotaTracker(daily_limit=args.quota_limit)
-    discovery = YouTubeDiscovery(api_key, quota_tracker, metadata_filter, visual_filter,
-                                 decision_log, sampling=args.sampling,
-                                 max_pages=args.max_pages_per_city, definition=definition,
-                                 run_id=run_id, profile=profile.name,
-                                 max_consecutive_errors=args.max_consecutive_errors,
-                                 on_accept=checkpoint_accept)
+    discovery = YouTubeDiscovery(
+        api_key,
+        quota_tracker,
+        metadata_filter,
+        visual_filter,
+        decision_log,
+        sampling=args.sampling,
+        max_pages=args.max_pages_per_city,
+        definition=definition,
+        run_id=run_id,
+        profile=profile.name,
+        max_consecutive_errors=args.max_consecutive_errors,
+        on_accept=checkpoint_accept,
+    )
 
-    processed: List[CityPlan] = []
+    processed: list[CityPlan] = []
     status = 'completed'
     try:
         for i, plan in enumerate(plans, 1):
             city = plan.entry.name
             if plan.ambiguous:
-                print(f"Warning: '{city}' is ambiguous in {plan.country_code}; supply "
-                      "an admin1 code or GeoNames ID in the cities file before making city claims.")
+                print(
+                    f"Warning: '{city}' is ambiguous in {plan.country_code}; supply "
+                    "an admin1 code or GeoNames ID in the cities file before making city claims."
+                )
             print(f"[{i}/{len(plans)}] {city} ({plan.country_code}) - {quota_tracker.get_status()}")
             region = plan.country_code if plan.country_code != 'UNKNOWN' else None
             discovery.city_context = {
-                **{key: value for key, value in contract_values(
-                    {'city_id': plan.city_id}, city=city, country_code=plan.country_code,
-                    admin1_code=plan.admin1_code,
-                    geonameid=plan.geonameid if plan.city_id.startswith('geonames:') else '').items()
-                   if key in IDENTITY_FIELDS},
+                **{
+                    key: value
+                    for key, value in contract_values(
+                        {'city_id': plan.city_id},
+                        city=city,
+                        country_code=plan.country_code,
+                        admin1_code=plan.admin1_code,
+                        geonameid=plan.geonameid if plan.city_id.startswith('geonames:') else '',
+                    ).items()
+                    if key in IDENTITY_FIELDS
+                },
                 'country_code': plan.country_code,
                 'country_code_source': plan.country_code_source,
             }
             try:
-                videos = discovery.search_city(city, plan.streams, per_city, since_date_iso,
-                                               until_date_iso, region_code=region,
-                                               seen_ids=global_seen, country_code=plan.country_code)
+                videos = discovery.search_city(
+                    city,
+                    plan.streams,
+                    per_city,
+                    since_date_iso,
+                    until_date_iso,
+                    region_code=region,
+                    seen_ids=global_seen,
+                    country_code=plan.country_code,
+                )
                 for v in videos:
                     v['country_code'] = plan.country_code
                     v['country_code_source'] = plan.country_code_source
@@ -1029,18 +1354,23 @@ def main():
                     break
             except VisualFilterBroken as e:
                 print(f"ABORTING: {e}")
-                print("The visual filter is not working in this environment; fix it (see README, "
-                      "'Visual filter access') or run with --filter none. Results so far are saved.")
+                print(
+                    "The visual filter is not working in this environment; fix it (see README, "
+                    "'Visual filter access') or run with --filter none. Results so far are saved."
+                )
                 status = 'visual_filter_failed'
                 break
             except HttpError as e:
-                if "quotaExceeded" in str(e):
+                if is_quota_error(e):
                     print(f"QUOTA EXCEEDED: Stopping search. {quota_tracker.get_status()}")
                     print("Please wait 24 hours for quota reset or request quota increase.")
                     status = 'quota_exceeded'
                     break
                 print(f"Error searching videos for {city}: {e}")
                 status = 'error'
+                if stops_the_run(e):
+                    print("ABORTING: the API rejected the key or project, so every later search would fail too.")
+                    break
             except Exception as e:
                 print(f"Error searching videos for {city}: {e}")
                 status = 'error'
@@ -1057,25 +1387,43 @@ def main():
             status = 'error'
         if status == 'completed' and sys.exc_info()[0] is not None:
             status = 'error'
-        manifest.update({
-            'status': status, 'finished_utc': utc_now(), 'output_csv': actual_output_path,
-            'quota_used': quota_tracker.used_quota,
-            'cities': [{'city': p.entry.name, 'country_code': p.country_code,
-                        'country_code_source': p.country_code_source, 'geonameid': p.geonameid,
-                        'latitude': p.latitude, 'longitude': p.longitude, 'ambiguous': p.ambiguous,
-                        'city_id': p.city_id, 'admin1_code': p.admin1_code,
-                        'languages': p.languages, 'streams': [s.label() for s in p.streams],
-                        'processed': p in processed, **p.stats} for p in plans],
-        })
+        manifest.update(
+            {
+                'status': status,
+                'finished_utc': utc_now(),
+                'output_csv': actual_output_path,
+                'quota_used': quota_tracker.used_quota,
+                'cities': [
+                    {
+                        'city': p.entry.name,
+                        'country_code': p.country_code,
+                        'country_code_source': p.country_code_source,
+                        'geonameid': p.geonameid,
+                        'latitude': p.latitude,
+                        'longitude': p.longitude,
+                        'ambiguous': p.ambiguous,
+                        'city_id': p.city_id,
+                        'admin1_code': p.admin1_code,
+                        'languages': p.languages,
+                        'streams': [s.label() for s in p.streams],
+                        'processed': p in processed,
+                        **p.stats,
+                    }
+                    for p in plans
+                ],
+            }
+        )
         write_manifest(manifest_path, manifest)
 
         print()
         print("=== Run summary ===")
         for plan in processed:
             st = plan.stats
-            print(f"  {plan.entry.name}: kept {st.get('kept', 0)} / examined {st.get('examined', 0)} "
-                  f"(metadata rejects {st.get('rejected_metadata', 0)}, visual rejects "
-                  f"{st.get('rejected_visual', 0)}, errors {st.get('errors', 0)}; {st.get('pages', 0)} page(s))")
+            print(
+                f"  {plan.entry.name}: kept {st.get('kept', 0)} / examined {st.get('examined', 0)} "
+                f"(metadata rejects {st.get('rejected_metadata', 0)}, visual rejects "
+                f"{st.get('rejected_visual', 0)}, errors {st.get('errors', 0)}; {st.get('pages', 0)} page(s))"
+            )
         print(f"  Total: {len(all_videos)} videos across {len(processed)}/{len(plans)} cities ({status})")
         print(f"Results saved to: {actual_output_path}")
         print(f"Decisions log: {decisions_path}")

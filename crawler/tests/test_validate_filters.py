@@ -1,8 +1,9 @@
 """Tests for scripts/validate_filters.py: the pure report logic and helpers (no network)."""
+
 import pytest
 
 pytest.importorskip('scipy')
-from conftest import REPO_ROOT, _load_path  # noqa: E402
+from conftest import REPO_ROOT, _load_path
 
 
 @pytest.fixture
@@ -11,8 +12,17 @@ def vf():
 
 
 def _item(label, group, name='Driving in Paris 4K', duration=1200):
-    return {'label': label, 'group': group, 'name': name, 'duration_seconds': duration, 'tags': [],
-            'description': '', 'live_broadcast': 'none', 'projection': '', 'frames': ['a', 'b', 'c']}
+    return {
+        'label': label,
+        'group': group,
+        'name': name,
+        'duration_seconds': duration,
+        'tags': [],
+        'description': '',
+        'live_broadcast': 'none',
+        'projection': '',
+        'frames': ['a', 'b', 'c'],
+    }
 
 
 def _score(street, person=True, internvl=None):
@@ -24,14 +34,21 @@ def _score(street, person=True, internvl=None):
 
 def test_report_counts_and_combinations(vf):
     items = {
-        'p1': _item(1, 'curated'), 'p2': _item(1, 'curated'),
-        'p3': _item(1, 'curated', duration=6 * 3600),             # metadata: too long
-        'n1': _item(0, 'easy:vlog', 'my morning routine'),         # fails YOLO
-        'n2': _item(0, 'hard:gta', 'GTA 5 driving gameplay'),      # fails metadata
+        'p1': _item(1, 'curated'),
+        'p2': _item(1, 'curated'),
+        'p3': _item(1, 'curated', duration=6 * 3600),  # metadata: too long
+        'n1': _item(0, 'easy:vlog', 'my morning routine'),  # fails YOLO
+        'n2': _item(0, 'hard:gta', 'GTA 5 driving gameplay'),  # fails metadata
         'n3': _item(0, 'hard:car-interior', 'Porsche walkaround'),  # passes everything
     }
-    scores = {'p1': _score(1.0), 'p2': _score(0.67, person=False), 'p3': _score(1.0),
-              'n1': _score(0.0, person=False), 'n2': _score(1.0), 'n3': _score(1.0)}
+    scores = {
+        'p1': _score(1.0),
+        'p2': _score(0.67, person=False),
+        'p3': _score(1.0),
+        'n1': _score(0.0, person=False),
+        'n2': _score(1.0),
+        'n3': _score(1.0),
+    }
     rep = vf.build_report(items, scores)
     assert (rep['n_positives'], rep['n_negatives']) == (3, 3)
     c = rep['configs']
@@ -42,7 +59,7 @@ def test_report_counts_and_combinations(vf):
     assert c['metadata + YOLO (default)']['rejected_negatives'] == [2, 3]
     assert rep['by_group']['hard:gta']['metadata + YOLO (default)'] == [1, 1]
     assert rep['by_group']['hard:car-interior']['metadata + YOLO (default)'] == [0, 1]
-    assert 'InternVL3 only' not in c                                  # no InternVL scores -> no such rows
+    assert 'InternVL3 only' not in c  # no InternVL scores -> no such rows
 
 
 def test_report_includes_internvl_when_scored(vf):

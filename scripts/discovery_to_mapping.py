@@ -38,6 +38,7 @@ Usage:
 """
 
 import argparse
+import contextlib
 import csv
 import json
 import math
@@ -47,26 +48,66 @@ import sys
 
 # The geocoder lives with the crawler; this script is run as scripts/<name>.py.
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'crawler'))
-from gazetteer import Gazetteer  # noqa: E402
-from contracts import CONTRACT_FIELDS, IDENTITY_FIELDS, contract_values  # noqa: E402
+from contracts import CONTRACT_FIELDS, IDENTITY_FIELDS, contract_values
+from gazetteer import Gazetteer
 
 UNKNOWN_TIME_OF_DAY = -1
+# video_provenance holds one JSON object per video of a city and passes csv's default limit of
+# 131,072 characters per field at roughly 190 videos. 2**31 - 1 is the largest value that fits
+# the C long this setting uses on Windows.
+csv.field_size_limit(2**31 - 1)
 VIDEO_EVIDENCE_FIELDS = [
-    'published_at', 'search_profile', 'search_query', 'search_language', 'search_duration',
-    'search_rank', 'filter_backend', 'filter_score', 'frame_source', 'video_url',
-    'channel_id', 'latitude', 'longitude',
+    'published_at',
+    'search_profile',
+    'search_query',
+    'search_language',
+    'search_duration',
+    'search_rank',
+    'filter_backend',
+    'filter_score',
+    'frame_source',
+    'video_url',
+    'channel_id',
+    'latitude',
+    'longitude',
 ]
 
 MAPPING_HEADER = [
-    'id', 'city', 'state', 'country', 'iso3', 'continent', 'lat', 'lon', 'gmp',
-    'population_city', 'population_country', 'traffic_mortality', 'literacy_rate',
-    'avg_height', 'med_age', 'gini', 'traffic_index', 'videos', 'time_of_day',
-    'start_time', 'end_time', 'vehicle_type', 'upload_date', 'fps_list', 'channel'
-] + ['country_code'] + CONTRACT_FIELDS + ['video_provenance']
+    'id',
+    'city',
+    'state',
+    'country',
+    'iso3',
+    'continent',
+    'lat',
+    'lon',
+    'gmp',
+    'population_city',
+    'population_country',
+    'traffic_mortality',
+    'literacy_rate',
+    'avg_height',
+    'med_age',
+    'gini',
+    'traffic_index',
+    'videos',
+    'time_of_day',
+    'start_time',
+    'end_time',
+    'vehicle_type',
+    'upload_date',
+    'fps_list',
+    'channel',
+    'country_code',
+    *CONTRACT_FIELDS,
+    'video_provenance',
+]
 
-MAPPING_ONE_EACH_HEADER = ['id', 'name', 'city', 'video', 'time_of_day',
-                           'start_time', 'end_time', 'downloaded', 'finished',
-                           'country_code'] + CONTRACT_FIELDS + VIDEO_EVIDENCE_FIELDS
+MAPPING_ONE_EACH_HEADER = [
+    *('id', 'name', 'city', 'video', 'time_of_day', 'start_time', 'end_time', 'downloaded', 'finished', 'country_code'),
+    *CONTRACT_FIELDS,
+    *VIDEO_EVIDENCE_FIELDS,
+]
 
 
 def clean_city_slug(city):
@@ -124,8 +165,10 @@ def geocode_row(entry, cc, gazetteer, names_by_iso3):
     entry['lat'], entry['lon'] = city.latitude, city.longitude
     entry['population_city'] = format_number(city.population)
     if city.ambiguous:
-        return (f"'{entry['city']}' is ambiguous within {city.country_code}; used GeoNames "
-                f"{city.geonameid} ({city.name}, pop {city.population:,}) - check lat/lon")
+        return (
+            f"'{entry['city']}' is ambiguous within {city.country_code}; used GeoNames "
+            f"{city.geonameid} ({city.name}, pop {city.population:,}) - check lat/lon"
+        )
     return None
 
 
@@ -202,6 +245,19 @@ def read_csv_rows(path):
         return list(csv.DictReader(f))
 
 
+def load_provenance(entry):
+    """The row's video_provenance cell as {video id: evidence object}."""
+    try:
+        provenance = json.loads(entry.get('video_provenance') or '{}')
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"Invalid video_provenance for city {entry.get('city')!r}") from e
+    if isinstance(provenance, dict):
+        provenance = {vid: evidence for vid, evidence in provenance.items() if evidence is not None}
+        if all(isinstance(evidence, dict) for evidence in provenance.values()):
+            return provenance
+    raise ValueError('video_provenance must contain objects keyed by video ID')
+
+
 def mapped_video_metadata(entry, vid):
     """Recover one queued job from an existing mapping, without rediscovering it.
 
@@ -212,32 +268,35 @@ def mapped_video_metadata(entry, vid):
     """
     videos = parse_bracketed(entry.get('videos'))
     index = videos.index(vid)
-    try:
-        provenance = json.loads(entry.get('video_provenance') or '{}')
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"Invalid video_provenance for city {entry.get('city')!r}") from exc
-    if not isinstance(provenance, dict) or not isinstance(provenance.get(vid, {}), dict):
-        raise ValueError('video_provenance must contain objects keyed by video ID')
+    provenance = load_provenance(entry)
     recovered = {key: entry.get(key, '') for key in IDENTITY_FIELDS}
     # City-level verification must never be copied to an individual video.
     for key in ('verified_city_id', 'eligibility_status', 'location_verification_source'):
         recovered.pop(key, None)
     recovered.update(provenance.get(vid, {}))
-    recovered.update(city=entry.get('city', ''), country_code=entry.get('country_code', ''),
-                     region_code=entry.get('country_code', ''),
-                     country=entry.get('country', ''), iso3=entry.get('iso3', ''),
-                     state=entry.get('state', ''))
+    recovered.update(
+        city=entry.get('city', ''),
+        country_code=entry.get('country_code', ''),
+        region_code=entry.get('country_code', ''),
+        country=entry.get('country', ''),
+        iso3=entry.get('iso3', ''),
+        state=entry.get('state', ''),
+    )
     for key in ('verified_city_id', 'eligibility_status', 'location_verification_source'):
         recovered[key] = provenance.get(vid, {}).get(key, '')
-    for key, evidence_key in (('start_time', 'clip_start_seconds'),
-                              ('end_time', 'clip_end_seconds'), ('time_of_day', None)):
+    for key, evidence_key in (
+        ('start_time', 'clip_start_seconds'),
+        ('end_time', 'clip_end_seconds'),
+        ('time_of_day', None),
+    ):
         items = parse_nested(entry.get(key))
         if len(items) != len(videos):
             raise ValueError(f"Cannot recover {vid}: {key} is not aligned with videos")
         values = parse_bracketed(items[index])
         if len(values) != 1:
-            raise ValueError(f"Cannot recover {vid}: {key} has multiple or missing intervals; "
-                             'supply an explicit queue row')
+            raise ValueError(
+                f"Cannot recover {vid}: {key} has multiple or missing intervals; supply an explicit queue row"
+            )
         value = parse_duration_seconds(values[0]) if evidence_key else values[0]
         if evidence_key and value is None:
             raise ValueError(f"Cannot recover {vid}: invalid {key}")
@@ -252,8 +311,7 @@ def main():
     ap.add_argument('--discovery', default='data/outputs/discovery.csv')
     ap.add_argument('--out-mapping-one-each', default='mapping_one_each.csv')
     ap.add_argument('--out-mapping', default='mapping.csv')
-    ap.add_argument('--append', action='store_true',
-                    help='Merge into existing output files instead of overwriting')
+    ap.add_argument('--append', action='store_true', help='Merge into existing output files instead of overwriting')
     args = ap.parse_args()
 
     if not os.path.exists(args.discovery):
@@ -271,10 +329,8 @@ def main():
     if args.append and os.path.exists(args.out_mapping_one_each):
         one_each_rows = read_csv_rows(args.out_mapping_one_each)
         for r in one_each_rows:
-            try:
+            with contextlib.suppress(ValueError):
                 next_id = max(next_id, int(r.get('id', 0)) + 1)
-            except ValueError:
-                pass
             m = re.match(r'(.*?)(\d+)$', r.get('name', ''))
             if m:
                 slug, n = m.group(1), int(m.group(2))
@@ -324,14 +380,13 @@ def main():
     # A previous run may have replaced the queue and crashed before the mapping.
     # Repair from the durable queue even if this invocation has a different input.
     input_ids = {(r.get('video') or r.get('id') or '').strip() for r in rows}
-    rows += [dict(r) for r in one_each_rows
-             if r.get('video') not in mapping_video_rows and r.get('video') not in input_ids]
+    rows += [
+        dict(r) for r in one_each_rows if r.get('video') not in mapping_video_rows and r.get('video') not in input_ids
+    ]
 
     # Preserve extension columns owned by users/downstream tools when widening files.
-    queue_header = list(dict.fromkeys(MAPPING_ONE_EACH_HEADER +
-                        [key for row in one_each_rows for key in row]))
-    mapping_header = list(dict.fromkeys(MAPPING_HEADER +
-                          [key for row in mapping_rows for key in row]))
+    queue_header = list(dict.fromkeys(MAPPING_ONE_EACH_HEADER + [key for row in one_each_rows for key in row]))
+    mapping_header = list(dict.fromkeys(MAPPING_HEADER + [key for row in mapping_rows for key in row]))
 
     converted = deduped = bad = 0
     examined_ids = set()
@@ -345,8 +400,9 @@ def main():
         if vid in duplicate_queued:
             raise ValueError(f'Duplicate queued video {vid!r}; reconcile jobs before appending')
         if vid in ambiguous_mapped:
-            raise ValueError(f'Ambiguous mapped video {vid!r}; reconcile its city/interval '
-                             'assignments before appending')
+            raise ValueError(
+                f'Ambiguous mapped video {vid!r}; reconcile its city/interval assignments before appending'
+            )
         if vid in examined_ids:
             deduped += 1
             continue
@@ -357,8 +413,9 @@ def main():
             _, queued_identity = identity_for(queue)
             _, mapped_identity = identity_for(mapping_rows[mapping_video_rows[vid]])
             if queued_identity['city_id'] != mapped_identity['city_id']:
-                raise ValueError(f'Conflicting city assignments for video {vid!r}; '
-                                 'reconcile the queue and mapping before appending')
+                raise ValueError(
+                    f'Conflicting city assignments for video {vid!r}; reconcile the queue and mapping before appending'
+                )
         # Existing names, analysis windows and job/verification state are authoritative.
         # They must survive both an append and a retry of a half-written bridge.
         merged = dict(row)
@@ -398,10 +455,17 @@ def main():
             slug = clean_city_slug(city)
             city_counters[slug] = city_counters.get(slug, 0) + 1
             queue = {
-                'id': next_id, 'name': f"{slug}{city_counters[slug]}", 'city': city, 'video': vid,
-                'time_of_day': tod, 'start_time': start_sec,
+                'id': next_id,
+                'name': f"{slug}{city_counters[slug]}",
+                'city': city,
+                'video': vid,
+                'time_of_day': tod,
+                'start_time': start_sec,
                 'end_time': end_sec if end_sec is not None else '',
-                'downloaded': '', 'finished': '', 'country_code': cc, **evidence,
+                'downloaded': '',
+                'finished': '',
+                'country_code': cc,
+                **evidence,
             }
             one_each_rows.append(queue)
             queue_by_video[vid] = queue
@@ -416,12 +480,10 @@ def main():
 
         row_idx = mapping_video_rows.get(vid, city_first_row.get(evidence['city_id']))
         if row_idx is None:
-            new_row = {col: '' for col in MAPPING_HEADER}
-            new_row.update(city=city, country_code=cc,
-                           **{key: evidence[key] for key in IDENTITY_FIELDS})
+            new_row = dict.fromkeys(MAPPING_HEADER, '')
+            new_row.update(city=city, country_code=cc, **{key: evidence[key] for key in IDENTITY_FIELDS})
             # Verification belongs to each video, not to an entire city row.
-            new_row.update(verified_city_id='', eligibility_status='unverified',
-                           location_verification_source='')
+            new_row.update(verified_city_id='', eligibility_status='unverified', location_verification_source='')
             warning = geocode_row(new_row, cc, gazetteer, names_by_iso3)
             if warning:
                 geo_warnings.append(warning)
@@ -441,19 +503,17 @@ def main():
             entry['eligibility_status'] = 'unverified'
         # Keep one evidence object per video; scalar dates, clips and eligibility would
         # incorrectly apply one video's claims to every video in the city's list.
-        try:
-            per_video = json.loads(entry.get('video_provenance') or '{}')
-        except (TypeError, ValueError):
-            raise ValueError(f"Invalid video_provenance for city {entry.get('city')!r}")
-        if not isinstance(per_video, dict):
-            raise ValueError('video_provenance must be an object keyed by video ID')
+        # Parsed once per city and serialised once at the end; doing both per video is
+        # quadratic in the number of videos of a city.
+        if '_provenance' not in entry:
+            entry['_provenance'] = load_provenance(entry)
+        per_video = entry['_provenance']
         previous = per_video.get(vid) or {}
         updated = {**previous, **{k: v for k, v in evidence.items() if v not in ('', None)}}
         if previous.get('location_verification_source') and not evidence.get('location_verification_source'):
             for key in ('verified_city_id', 'eligibility_status', 'location_verification_source'):
                 updated[key] = previous.get(key, '')
         per_video[vid] = updated
-        entry['video_provenance'] = json.dumps(per_video, ensure_ascii=False, sort_keys=True)
         # Native formats: videos/upload_date/channel are FLAT lists ([a,b,...]);
         # time_of_day/start_time/end_time are NESTED ([[0],[1],...]).
         entry.setdefault('_videos', parse_bracketed(entry.get('videos')))
@@ -468,8 +528,7 @@ def main():
             # Keep native aligned columns consistent with the authoritative queue,
             # rather than changing only the JSON provenance for an edited window.
             index = entry['_videos'].index(vid)
-            for key, value in (('_tod', tod), ('_start', start_sec),
-                               ('_end', end_sec if end_sec is not None else 0)):
+            for key, value in (('_tod', tod), ('_start', start_sec), ('_end', end_sec if end_sec is not None else 0)):
                 if len(entry[key]) != len(entry['_videos']):
                     raise ValueError(f'Cannot update {vid}: {key[1:]} is not aligned with videos')
                 entry[key][index] = f'[{value}]'
@@ -499,11 +558,12 @@ def main():
     write_csv_atomic(args.out_mapping_one_each, queue_header, one_each_rows)
 
     # --- Write mapping.csv (original row order preserved; untouched rows verbatim) ---
-    existing_num_ids = [int(r['id']) for r in mapping_rows
-                        if str(r.get('id', '')).strip().isdigit()]
+    existing_num_ids = [int(r['id']) for r in mapping_rows if str(r.get('id', '')).strip().isdigit()]
     next_num_id = max(existing_num_ids, default=0) + 1
     touched = 0
     for entry in mapping_rows:
+        if '_provenance' in entry:
+            entry['video_provenance'] = json.dumps(entry.pop('_provenance'), ensure_ascii=False, sort_keys=True)
         if not str(entry.get('id', '')).strip():
             entry['id'] = next_num_id
             next_num_id += 1
@@ -529,8 +589,10 @@ def main():
     print(f"Wrote {len(mapping_rows)} city rows ({touched} touched) -> {args.out_mapping}")
     for warning in geo_warnings:
         print(f"Geocoding: {warning}")
-    print("Note: new mapping.csv rows get location columns from GeoNames; socio-economic "
-          "columns (gmp, gini, traffic_index, ...) are left blank for external enrichment.")
+    print(
+        "Note: new mapping.csv rows get location columns from GeoNames; socio-economic "
+        "columns (gmp, gini, traffic_index, ...) are left blank for external enrichment."
+    )
 
 
 if __name__ == '__main__':

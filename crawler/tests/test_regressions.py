@@ -1,8 +1,10 @@
 """Regression tests for issues found in adversarial review of the QoL rewrite."""
+
 import csv
+from pathlib import Path
 
 import pytest
-from conftest import FakeYouTube, make_search_item, make_details
+from conftest import FakeYouTube, http_error, make_details, make_search_item, read_rows
 
 TERM = "London driving 4K"
 
@@ -17,12 +19,28 @@ def _search(d, pedx, max_results=10, seen_ids=None):
 
 
 def _row(vid):
-    return {'id': vid, 'name': 'n', 'city': 'London', 'video': vid, 'video_url': 'u',
-            'time_of_day': 'unknown', 'start_time': '0:00', 'end_time': '0:02:30',
-            'region_code': 'GB', 'channel_name': 'ch', 'channel_url': 'cu',
-            'published_at': '', 'country_code': 'GB', 'duration_seconds': 150,
-            'view_count': '', 'like_count': '', 'comment_count': '', 'thumbnail_url': '',
-            'latitude': '', 'longitude': ''}
+    return {
+        'id': vid,
+        'name': 'n',
+        'city': 'London',
+        'video': vid,
+        'video_url': 'u',
+        'time_of_day': 'unknown',
+        'start_time': '0:00',
+        'end_time': '0:02:30',
+        'region_code': 'GB',
+        'channel_name': 'ch',
+        'channel_url': 'cu',
+        'published_at': '',
+        'country_code': 'GB',
+        'duration_seconds': 150,
+        'view_count': '',
+        'like_count': '',
+        'comment_count': '',
+        'thumbnail_url': '',
+        'latitude': '',
+        'longitude': '',
+    }
 
 
 def test_missing_details_leaves_videos_unseen(pedx):
@@ -48,11 +66,13 @@ def test_surplus_page_ids_not_marked_seen(pedx):
 
 def test_quota_exceeded_in_details_propagates(pedx):
     """quotaExceeded from the details call must stop the run, not be swallowed."""
+
     class _QuotaVideos:
         def list(self, part, id):
             class _R:
-                def execute(self_inner):
-                    raise pedx.HttpError("quotaExceeded")
+                def execute(self_inner, num_retries=0):
+                    raise http_error(403, 'quotaExceeded')
+
             return _R()
 
     d = _discovery(pedx, {(TERM, None): {'items': [make_search_item('v1')]}}, {})
@@ -68,11 +88,11 @@ def test_append_incompatible_header_falls_back(pedx, tmp_path):
         # migrated and must be diverted instead.
         f.write("id,city,name\nx,London,old\n")
     path = pedx.save_to_csv([_row('v1')], out, append=True)
-    assert path != out                                   # diverted to a new file
+    assert path != out  # diverted to a new file
     with open(path, newline='', encoding='utf-8') as f:
         rows = list(csv.DictReader(f))
     assert rows[0]['id'] == 'v1' and 'duration_seconds' in rows[0]
-    assert len(open(out, encoding='utf-8').read().splitlines()) == 2  # original untouched
+    assert len(Path(out).read_text(encoding='utf-8').splitlines()) == 2  # original untouched
 
 
 @pytest.mark.parametrize("n_cols", [11, 13])
@@ -92,20 +112,20 @@ def test_append_upgrades_prefix_schema_in_place(pedx, tmp_path, n_cols):
 
     path = pedx.save_to_csv([_row('v1')], out, append=True)
 
-    assert path == out                                   # same file, no fallback
-    assert list(tmp_path.glob('legacy_*.csv')) == []      # nothing diverted
-    assert list(tmp_path.glob('*.upgrading')) == []       # temp file cleaned up
+    assert path == out  # same file, no fallback
+    assert list(tmp_path.glob('legacy_*.csv')) == []  # nothing diverted
+    assert list(tmp_path.glob('*.upgrading')) == []  # temp file cleaned up
     with open(out, newline='', encoding='utf-8') as f:
         reader = csv.reader(f)
-        assert next(reader) == pedx.CSV_FIELDNAMES       # full header
+        assert next(reader) == pedx.CSV_FIELDNAMES  # full header
         widths = {len(r) for r in reader}
-    assert widths == {len(pedx.CSV_FIELDNAMES)}          # no ragged rows
-    rows = _read_rows(out)
+    assert widths == {len(pedx.CSV_FIELDNAMES)}  # no ragged rows
+    rows = read_rows(out)
     assert [r['id'] for r in rows] == ['old1', 'v1']
     # migrated row keeps its old values and gets '' for the new columns
     assert all(rows[0][k] == legacy[k] for k in old_fields)
     assert all(rows[0][k] == '' for k in pedx.CSV_FIELDNAMES[n_cols:])
-    assert rows[1]['duration_seconds'] == '150'          # appended row is complete
+    assert rows[1]['duration_seconds'] == '150'  # appended row is complete
 
 
 def test_upgrade_then_append_is_idempotent(pedx, tmp_path):
@@ -115,24 +135,19 @@ def test_upgrade_then_append_is_idempotent(pedx, tmp_path):
     with open(out, 'w', newline='', encoding='utf-8') as f:
         w = csv.DictWriter(f, fieldnames=old_fields)
         w.writeheader()
-        w.writerow({k: '' for k in old_fields} | {'id': 'old1'})
+        w.writerow(dict.fromkeys(old_fields, '') | {'id': 'old1'})
     pedx.save_to_csv([_row('v1')], out, append=True)
     pedx.save_to_csv([_row('v2')], out, append=True)
-    content = open(out, encoding='utf-8').read()
+    content = Path(out).read_text(encoding='utf-8')
     assert content.count('id,name,city') == 1
-    assert [r['id'] for r in _read_rows(out)] == ['old1', 'v1', 'v2']
-
-
-def _read_rows(path):
-    with open(path, newline='', encoding='utf-8-sig') as f:
-        return list(csv.DictReader(f))
+    assert [r['id'] for r in read_rows(out)] == ['old1', 'v1', 'v2']
 
 
 def test_append_empty_file_writes_header(pedx, tmp_path):
     out = str(tmp_path / "empty.csv")
-    open(out, 'w').close()  # pre-existing 0-byte file
+    Path(out).touch()  # pre-existing 0-byte file
     pedx.save_to_csv([_row('v1')], out, append=True)
-    content = open(out, encoding='utf-8').read()
+    content = Path(out).read_text(encoding='utf-8')
     assert content.startswith('id,name,city')  # header written despite file existing
     assert 'v1' in content
 

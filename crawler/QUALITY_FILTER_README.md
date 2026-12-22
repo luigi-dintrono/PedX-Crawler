@@ -42,17 +42,11 @@ each one, average, compare to `--threshold`.
 
 | Source | Frames | Needs | Notes |
 |---|---|---|---|
-| `stream` | `--frames N` (default 5) at the midpoints of N equal slices of the video (10%, 30%, ... 90%), full resolution | YouTube must serve the media: cookies or a PO-token plugin | yt-dlp (Python API) resolves the stream; ffmpeg seeks through a localhost range proxy ([video_access.py](video_access.py)) |
-| `thumbnails` | YouTube's 3 auto-generated frames `mq1`-`mq3` (320x180) | nothing: public `i.ytimg.com` images | positions are not guaranteed (commonly the 25/50/75% marks); timestamps are logged as null; small pedestrians can be missed |
-| `auto` (default) | `stream`, then `thumbnails` for the rest of the run once YouTube refuses the stream | - | `decisions.csv` records `frame_source` per verdict |
+| `thumbnails` (default) | YouTube's 3 auto-generated frames `mq1` to `mq3` (320x180) | nothing: public `i.ytimg.com` images | positions are not documented (commonly the 25/50/75% marks); timestamps are logged as null; small pedestrians can be missed |
+| `stream` | `--frames N` (default 5) at the midpoints of N equal slices of the video (10%, 30%, ... 90%), up to 720p | ffmpeg, yt-dlp and a JavaScript runtime | about 7 s per video; at least half of the frames must be readable; see [video_access.py](video_access.py) |
+| `auto` | `stream`, then `thumbnails` for the rest of the run once the stream is unavailable | as `stream` | mixes two kinds of evidence in one run |
 
-Why `auto`: without cookies or a PO-token plugin, YouTube served only the first ~6 MB of
-the one video tested and refused deeper seeks (HTTP 403); see the README's
-[Visual filter access](../README.md#visual-filter-access). With `--frame-source stream`
-the check returns `error` (never `accept`) and the run aborts after
-`--max-consecutive-errors` consecutive failures. Black letterbox/pillarbox bars are
-excluded from the brightness measurement (only when present symmetrically on both sides and
-near-pure black, so dark night frames are never cropped).
+`thumbnails` is the default because it gives every video the same evidence and the validation below used it. The README's [Visual filter access](../README.md#visual-filter-access) covers rate limits and refusals. The stream counts as unavailable when YouTube refuses it, asks for a bot check or rate-limits the session, and when ffmpeg or yt-dlp is missing. Symmetric, near-pure black letterbox bars are excluded from the brightness measurement.
 
 ### YOLO (`--filter yolo`)
 
@@ -107,12 +101,12 @@ label comes from title words (`night`, `sunset`, `noche`, `夜`, ...) or stays `
 
 ## Validation
 
-**What was measured** (16 October 2026, thumbnail frames, `yolo26n.pt`, `InternVL3-1B-hf`):
+**What was measured** (22 December 2026, thumbnail frames, torch 2.16, Transformers 5.27, Ultralytics 8.4.253, `yolo26n.pt`, `InternVL3-1B-hf`):
 
 * **Positives:** 195 random videos from PedX-Insight's curated `mapping.csv` (videos its
   author kept for analysis). Not hand-checked: some may be unusable in ways the filters should
   catch.
-* **Negatives:** 398 search results (`videoDuration=medium`) for ten queries that should *not*
+* **Negatives:** 399 search results (`videoDuration=medium`) for ten queries that should *not*
   count as on-profile road-user footage, 40 each: easy (`morning routine vlog`, `cooking recipe
   tutorial`, `podcast interview full episode`, `minecraft survival lets play`, `piano tutorial
   for beginners`) and hard (`Tokyo drone footage 4K`, `city traffic timelapse 4K`, `GTA 5
@@ -127,42 +121,33 @@ label comes from title words (`night`, `sunset`, `noche`, `夜`, ...) or stays `
 
 | Configuration | Sensitivity (curated kept) | Specificity (negatives rejected) |
 |---|---|---|
-| Metadata filter only | 96.9% [93.5-98.6] (189/195) | 42.2% [37.5-47.1] (168/398) |
-| YOLO street-scene only | 86.7% [81.2-90.7] (169/195) | 79.1% [74.9-82.8] (315/398) |
-| **Metadata + YOLO street-scene (default)** | **84.1% [78.3-88.6] (164/195)** | **89.9% [86.6-92.5] (358/398)** |
-| Metadata + YOLO + `--require-person` | 34.9% [28.5-41.8] (68/195) | 94.5% [91.8-96.3] (376/398) |
+| Metadata filter only | 96.9% [93.5-98.6] (189/195) | 41.6% [36.9-46.5] (166/399) |
+| YOLO street-scene only | 88.7% [83.5-92.4] (173/195) | 82.0% [77.9-85.4] (327/399) |
+| **Metadata + YOLO street-scene (default)** | **86.2% [80.6-90.3] (168/195)** | **89.7% [86.4-92.3] (358/399)** |
+| Metadata + YOLO + `--require-person` | 36.4% [30.0-43.4] (71/195) | 93.7% [90.9-95.7] (374/399) |
 
 The six curated videos the metadata filter rejected were all longer than 3 hours.
 
-Negatives rejected by the default configuration, by group: cooking, podcast, game, music 100%
-(40/40); vlog 98%; GTA 100%; train cab 100%; drone 98%; timelapse 84%; **car interior / showroom
-walkarounds only 20%** (8/40) - indoor-and-exterior car reviews look like street scenes to a
-vehicle detector, and a vision-language model or a title keyword is the way to catch them.
+Negatives rejected by the default configuration, by group: cooking, podcast, game, music, vlog,
+GTA and train cab 100% (40/40 each); drone 98% (39/40); timelapse 85% (33/39); **car interior and
+showroom walkarounds only 15%** (6/40). A vehicle detector scores car reviews as street scenes.
 
-**Results, InternVL3-1B-hf** (the same 195 curated videos, but only a stratified **100**
-of the negatives, 10 per group: the GPU was shared with another job and CPU inference takes
-~11 s per video, so the rest were not scored). Mean P(yes) over the 3 frames; ROC-AUC
-**0.959** (curated vs these negatives; median score 0.82 vs 0.06):
+**Results, InternVL3-1B-hf** (same videos, mean P(yes) over the 3 frames, bfloat16 on CUDA):
 
-| Configuration (same 195 curated / 100 negatives) | Sensitivity | Specificity |
+| Configuration | Sensitivity | Specificity |
 |---|---|---|
-| Metadata + YOLO (default `--filter yolo`) | 84.1% [78.3-88.6] (164/195) | 91.0% [83.8-95.2] (91/100) |
-| InternVL3 only, threshold 0.5 | 95.4% [91.5-97.6] (186/195) | 90.0% [82.6-94.5] (90/100) |
-| **Metadata + InternVL3, threshold 0.5 (default)** | **92.3% [87.7-95.3] (180/195)** | **100% [96.3-100] (100/100)** |
-| Metadata + InternVL3, threshold 0.4 | 94.4% [90.2-96.8] (184/195) | 99.0% [94.6-99.8] (99/100) |
-| Metadata + InternVL3, threshold 0.6 | 87.2% [81.8-91.2] (170/195) | 100% [96.3-100] (100/100) |
+| InternVL3 only, threshold 0.5 | 95.4% [91.5-97.6] (186/195) | 93.5% [90.6-95.5] (373/399) |
+| **Metadata + InternVL3, threshold 0.5 (default)** | **92.3% [87.7-95.3] (180/195)** | **98.5% [96.8-99.3] (393/399)** |
+| Metadata + InternVL3, threshold 0.4 | 94.4% [90.2-96.8] (184/195) | 98.5% [96.8-99.3] (393/399) |
+| Metadata + InternVL3, threshold 0.6 | 87.2% [81.8-91.2] (170/195) | 98.5% [96.8-99.3] (393/399) |
 
-InternVL3 alone rejected car showroom walkarounds 10/10 (YOLO: 2/10) and missed the most
-timelapse-query results (4/10 rejected; as noted, some of those are real driving videos); the
-metadata filter catches the rest of the hard groups. The 0.5 default sits where sensitivity
-is still above 92% and no sampled negative passed; the sweep from 0.1 to 0.9 is smooth
-(sensitivity falls from 99.5% to 21%, specificity rises from 60% to 98%), so the choice is
-not knife-edge. Treat the specificity as roughly 96-100% (the Wilson interval), not exactly
-100%. Positives were scored on the GPU in bfloat16 and negatives on the CPU in float32; the
-five videos scored both ways differed by at most 0.006. YOLO and InternVL3 (both at their
-defaults) agree on 87% of the 295 videos. **On this evidence InternVL3 is the better
-backend when a GPU is available**; YOLO is the cheap CPU option. Only the 1B checkpoint was
-run; the default 8B was not.
+InternVL3 rejected all 40 car walkarounds (YOLO: 4/40). All 6 negatives that passed the default
+configuration are timelapse results, and some of those are real driving videos. **On this
+evidence InternVL3 is the better backend when a GPU is available**; YOLO is the CPU option. Only
+the 1B checkpoint was run; the default 8B was not. An October 2026 run scored only 100 of the
+negatives with InternVL3 and rejected all of them.
+
+Scoring takes about 0.3 s per video on thumbnails and 1 s on five 720p frames (1B checkpoint).
 
 Reproduce with `scripts/validate_filters.py` (`collect`, `score --internvl3-model
 OpenGVLab/InternVL3-1B-hf`, `report`).
@@ -190,13 +175,11 @@ pip install -e ".[yolo]"        # or ".[internvl3]"; stream frames also need ffm
 ```
 
 Windows: `winget install ffmpeg`; macOS: `brew install ffmpeg`; Debian/Ubuntu:
-`apt install ffmpeg`. Thumbnail frames need neither ffmpeg nor yt-dlp. For a GPU, install a
-CUDA build of `torch` first.
+`apt install ffmpeg`. Thumbnail frames need neither ffmpeg nor yt-dlp. For a GPU, use
+`uv sync --extra internvl3`, which installs CUDA builds of `torch`.
 
 Troubleshooting:
 
-* Importing Transformers fails with a torch/torchaudio CUDA-version mismatch: reinstall
-  `torchaudio` to match `torch`, or uninstall it (the filters do not use audio).
 * InternVL3 hangs while loading: `from_pretrained` contacts the Hugging Face hub even when
   the weights are cached. Once the model is downloaded, set `HF_HUB_OFFLINE=1`.
 * A shared GPU: inference can stall for minutes while another job saturates it. The crawler

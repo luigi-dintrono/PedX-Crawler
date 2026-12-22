@@ -3,12 +3,12 @@ name = "pedx-crawler"
 version = "0.2.0"
 description = "Discovers YouTube road-user videos by city for the PedX pipeline (Crawler -> Insight -> Visualizer)"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 
 # Core: crawl + bridge, no ML. `pip install -e .`
 dependencies = [
-    "google-api-python-client>=2.198.0",
-    "python-dotenv>=1.2.2",
+    "google-api-python-client>=2.204.1",
+    "python-dotenv>=1.2.4",
     "requests>=2.34.2",          # the localhost range proxy used by the visual filters
     "geonamescache>=3.0.2",      # offline city / country / coordinate lookup
 ]
@@ -16,31 +16,33 @@ dependencies = [
 [project.optional-dependencies]
 # Visual filter, YOLO backend: `pip install -e ".[yolo]"` (also needs ffmpeg on PATH)
 yolo = [
-    "ultralytics>=8.4.92",       # YOLO26 (default) and YOLO11 checkpoints
-    "yt-dlp>=2026.7.4",
-    "Pillow>=10.0",
+    "ultralytics>=8.4.253",       # YOLO26 (default) and YOLO11 checkpoints
+    "yt-dlp[default]>=2026.12.12",
+    "Pillow>=13.0.0",
 ]
 # Visual filter, InternVL3 backend (native Transformers, no trust_remote_code):
 # `pip install -e ".[internvl3]"`. Install a CUDA build of torch first if you want a GPU.
 internvl3 = [
-    "torch>=2.13.0",
-    "torchvision>=0.28.0",
-    "transformers>=5.13.1",
-    "yt-dlp>=2026.7.4",
-    "Pillow>=10.0",
+    "torch>=2.16.0",
+    "torchvision>=0.29.2",
+    "transformers>=5.27.1",
+    "yt-dlp[default]>=2026.12.12",
+    "Pillow>=13.0.0",
 ]
 # scripts/evaluate_filter.py
 eval = [
-    "numpy>=2.0",
-    "scipy>=1.14",
+    "numpy>=2.5.5",
+    "scipy>=1.18.1",
 ]
 # Offline test suite: `pip install -e ".[dev]"` (the ML libraries are stubbed in tests)
 dev = [
-    "pytest>=8.0",
-    "numpy>=2.0",
-    "scipy>=1.14",
-    "Pillow>=10.0",
-    "yt-dlp>=2026.7.4",
+    "pytest>=9.2.0",
+    "pytest-xdist>=3.8.0",
+    "ruff>=0.17.8",
+    "numpy>=2.5.5",
+    "scipy>=1.18.1",
+    "Pillow>=13.0.0",
+    "yt-dlp[default]>=2026.12.12",
 ]
 
 [tool.setuptools]
@@ -50,3 +52,34 @@ py-modules = []
 [tool.pytest.ini_options]
 testpaths = ["crawler/tests"]
 addopts = "-q"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "UP", "B", "C4", "SIM", "PERF", "RUF"]
+ignore = [
+    "E501",     # the formatter owns line length; long help strings and tables stay readable
+    "RUF001",   # localized search terms contain Cyrillic and CJK characters on purpose
+    "RUF002",
+    "RUF003",
+    "PERF203",  # try/except inside a loop is how one bad item is kept from ending a crawl
+]
+
+[tool.ruff.lint.per-file-ignores]
+"crawler/tests/*" = ["C408", "RUF012"]
+
+[tool.ruff.format]
+quote-style = "preserve"
+
+# PyPI's Windows torch wheels are CPU-only. Take CUDA builds from PyTorch's own index on
+# Windows and Linux; macOS keeps the PyPI wheels.
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu132", marker = "sys_platform == 'win32' or sys_platform == 'linux'" }]
+torchvision = [{ index = "pytorch-cu132", marker = "sys_platform == 'win32' or sys_platform == 'linux'" }]
