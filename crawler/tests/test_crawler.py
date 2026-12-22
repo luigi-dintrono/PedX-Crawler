@@ -1,7 +1,9 @@
 """Tests for pedx-crawler.py: pure helpers, the search loop, sampling, dedup, CSV I/O."""
 
 import csv
+import json
 
+import httplib2
 import pytest
 from conftest import FakeYouTube, make_details, make_search_item
 
@@ -79,6 +81,22 @@ def test_load_cities_formats(pedx, tmp_path):
     ]
 
 
+def test_load_cities_quoted_names(pedx, tmp_path):
+    f = tmp_path / 'cities.txt'
+    f.write_text('"Washington, D.C.",US\nMoscow, RU, Москва, 48, 524901\n', encoding='utf-8')
+    first, second = pedx.load_cities(str(f))
+    assert (first.name, first.country_code) == ('Washington, D.C.', 'US')
+    assert (second.local_name, second.admin1_code, second.geonameid) == ('Москва', '48', 524901)
+
+
+def test_load_cities_rejects_a_line_without_a_name(pedx, tmp_path, capsys):
+    f = tmp_path / 'cities.txt'
+    f.write_text('London,GB\n,FR\n', encoding='utf-8')
+    with pytest.raises(SystemExit):
+        pedx.load_cities(str(f))
+    assert 'no city name' in capsys.readouterr().out
+
+
 def test_interleave_round_robin(pedx):
     assert pedx.interleave([[1, 2, 3], ['a'], ['x', 'y']]) == [1, 'a', 'x', 2, 'y', 3]
 
@@ -102,6 +120,16 @@ def test_plan_city_uses_gazetteer_country_and_language(pedx):
     ]
     explicit = pedx.plan_city(pedx.CityEntry('London', 'GB'), gz, profile, 'auto', ['any'], False)
     assert explicit.country_code_source == 'cities_file' and explicit.languages == ['en']
+
+
+def test_plan_city_normalises_country_codes(pedx):
+    gz = pedx.Gazetteer()
+    profile = pedx.PROFILES['dashcam']
+    for written, iso2 in (('UK', 'GB'), ('DEU', 'DE'), ('FRANCE', 'FR')):
+        plan = pedx.plan_city(pedx.CityEntry('X', written), gz, profile, 'auto', ['any'], False)
+        assert plan.country_code == iso2
+    with pytest.raises(ValueError, match="unknown country code 'ZZ'"):
+        pedx.plan_city(pedx.CityEntry('X', 'ZZ'), gz, profile, 'auto', ['any'], False)
 
 
 # --- search loop -------------------------------------------------------------
@@ -345,22 +373,68 @@ def test_circuit_breaker_resets_on_any_verdict(pedx):
     assert _search(d, pedx) == []  # never 3 errors in a row -> no abort
 
 
-def test_retry_on_transient_error(pedx, monkeypatch):
-    monkeypatch.setattr(pedx.time, 'sleep', lambda *_: None)  # don't actually wait
-    calls = {'n': 0}
+# --- API access: retries, key handling, failure modes --------------------------------
 
-    class FlakyReq:
-        def execute(self):
-            calls['n'] += 1
-            if calls['n'] < 3:
-                err = pedx.HttpError()
-                err.resp = type('R', (), {'status': 503})()
-                raise err
-            return {'ok': True}
 
-    d = pedx.YouTubeDiscovery(youtube=object())
-    assert d._execute_with_retry(FlakyReq(), 'test') == {'ok': True}
-    assert calls['n'] == 3  # two failures then success
+def _client(pedx, monkeypatch, *responses):
+    """The real Google client on canned HTTP responses; returns (client, list of requests)."""
+    from googleapiclient.discovery import build
+
+    requests = []
+
+    class Transport:
+        def request(self, uri, method, headers=None, **kwargs):
+            requests.append((uri, headers))
+            status, body = responses[min(len(requests), len(responses)) - 1]
+            return httplib2.Response({'status': status, 'content-type': 'application/json'}), json.dumps(body).encode()
+
+    monkeypatch.setattr('googleapiclient.http.time.sleep', lambda *_: None, raising=False)
+    monkeypatch.setattr('time.sleep', lambda *_: None)
+    monkeypatch.setattr(pedx, 'build', build)
+    monkeypatch.setattr(pedx, 'build_http', Transport)
+    return pedx.build_youtube('AIza-SECRET'), requests
+
+
+def _error_body(status, reason):
+    return {'error': {'code': status, 'message': reason, 'errors': [{'reason': reason}]}}
+
+
+@pytest.mark.parametrize('status,reason', [(503, 'backendError'), (429, 'tooManyRequests'), (403, 'rateLimitExceeded')])
+def test_transient_api_errors_are_retried(pedx, monkeypatch, status, reason):
+    fail = (status, _error_body(status, reason))
+    client, requests = _client(pedx, monkeypatch, fail, fail, (200, {'items': [make_search_item('v1')]}))
+    d = pedx.YouTubeDiscovery(youtube=client)
+    assert [c.video_id for c in d._fetch_page(_stream(pedx), '2020-01-01T00:00:00Z', None, None)] == ['v1']
+    assert len(requests) == 3 and not d.had_errors
+
+
+def test_api_key_never_appears_in_urls_or_errors(pedx, monkeypatch, capsys):
+    client, requests = _client(pedx, monkeypatch, (400, _error_body(400, 'invalidRegionCode')))
+    _search(pedx.YouTubeDiscovery(youtube=client), pedx)
+    uri, headers = requests[0]
+    assert headers['X-Goog-Api-Key'] == 'AIza-SECRET'
+    assert 'SECRET' not in uri and 'SECRET' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('status,reason', [(403, 'accessNotConfigured'), (400, 'API key not valid. Please pass one.')])
+def test_rejected_api_key_stops_instead_of_failing_on_every_stream(pedx, monkeypatch, status, reason):
+    client, requests = _client(pedx, monkeypatch, (status, _error_body(status, reason)))
+    with pytest.raises(pedx.HttpError):
+        _search(pedx.YouTubeDiscovery(youtube=client), pedx, streams=[_stream(pedx, q) for q in 'abc'])
+    assert len(requests) == 1
+
+
+def test_failed_detail_lookup_marks_the_run_as_incomplete(pedx):
+    table = {(TERM, None): {'items': [make_search_item('v1')]}}
+    d = _discovery(pedx, table, {})
+
+    class Broken:
+        def list(self, **kwargs):
+            raise ConnectionError('network down')
+
+    d.youtube._videos = Broken()
+    assert _search(d, pedx) == []
+    assert d.had_errors  # up to 50 candidates were dropped; the run must not report success
 
 
 # --- CSV I/O -----------------------------------------------------------------

@@ -105,21 +105,24 @@ def wilson(k: int, n: int) -> tuple[float | None, float | None, float | None]:
 def stratified_recall(sizes: dict[str, int], labels: dict[str, list[int]]) -> float | None:
     est = {h: sizes[h] * (np.mean(labels[h]) if labels[h] else 0.0) for h in STRATA}
     total = sum(est.values())
-    return est['accept'] / total if total > 0 else None
+    return float(est['accept'] / total) if total > 0 else None
 
 
 def bootstrap_recall(sizes, labels, n_boot=4000, seed=0):
+    """Percentile interval from resampling the labels within each stratum. Labels are 0/1, so
+    the number of 1s in a resample of n labels is Binomial(n, observed proportion)."""
     rng = np.random.default_rng(seed)
-    arrays = {h: np.asarray(labels[h], dtype=float) for h in STRATA}
-    draws = []
-    for _ in range(n_boot):
-        resampled = {h: list(rng.choice(a, size=len(a), replace=True)) if len(a) else [] for h, a in arrays.items()}
-        r = stratified_recall(sizes, resampled)
-        if r is not None:
-            draws.append(r)
-    if not draws:
+    est = {h: np.zeros(n_boot) for h in STRATA}
+    for h in STRATA:
+        if labels[h]:
+            n = len(labels[h])
+            est[h] = sizes[h] * rng.binomial(n, np.mean(labels[h]), size=n_boot) / n
+    total = sum(est.values())
+    draws = est['accept'][total > 0] / total[total > 0]
+    if not len(draws):
         return None, None
-    return float(np.percentile(draws, 2.5)), float(np.percentile(draws, 97.5))
+    low, high = np.percentile(draws, [2.5, 97.5])
+    return float(low), float(high)
 
 
 def evaluate(

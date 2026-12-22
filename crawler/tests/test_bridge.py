@@ -458,3 +458,14 @@ def test_mapping_write_is_atomic(bridge, monkeypatch, tmp_path):
     write_discovery_csv(disc, [discovery_row('v1', 'Ulm', 'DE')])
     _run(bridge, monkeypatch, tmp_path, disc)
     assert not list(tmp_path.glob('*.tmp'))
+
+
+def test_append_still_works_for_a_city_with_hundreds_of_videos(bridge, monkeypatch, tmp_path):
+    """video_provenance passes csv's default field limit (131,072 characters) at ~190 videos."""
+    disc = tmp_path / 'disc.csv'
+    write_discovery_csv(disc, [discovery_row(f'video{i:06d}') for i in range(400)])
+    _, mapping = _run(bridge, monkeypatch, tmp_path, disc)
+    assert len(mapping[0]['video_provenance']) > 131_072
+    write_discovery_csv(disc, [discovery_row('new00000001')])
+    _, mapping = _run(bridge, monkeypatch, tmp_path, disc, append=True)
+    assert len(bridge.load_provenance(mapping[0])) == len(bridge.parse_bracketed(mapping[0]['videos'])) == 401

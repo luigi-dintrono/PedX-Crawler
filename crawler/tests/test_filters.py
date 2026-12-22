@@ -169,7 +169,8 @@ def test_sampler_spreads_timestamps_across_video(tmp_path):
 
 def test_sampler_ffmpeg_command_seeks_before_input(tmp_path):
     s = fc.FrameSampler(temp_dir=str(tmp_path), n_frames=2, js_runtime=None)
-    cmd = s._ffmpeg_command('http://127.0.0.1:1/video', 12.5, tmp_path / 'f.jpg')
+    cmd = s._ffmpeg_command('http://127.0.0.1:1/video', 12.5, tmp_path / 'f.jpg', {'User-Agent': 'UA', 'Referer': 'R'})
+    assert cmd[cmd.index('-headers') + 1] == 'User-Agent: UA\r\nReferer: R\r\n'
     assert cmd.index('-ss') < cmd.index('-i') and cmd[cmd.index('-ss') + 1] == '12.5'
     assert '-nostdin' in cmd and cmd[-1].endswith('f.jpg')
 

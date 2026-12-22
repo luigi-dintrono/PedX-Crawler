@@ -272,10 +272,7 @@ def resolve_languages(spec: str, profile: SearchProfile, country_languages: Sequ
     spec = (spec or 'auto').strip()
     if spec == 'none':
         return [None]
-    if spec == 'auto':
-        wanted = list(country_languages[:1]) + ['en']
-    else:
-        wanted = [c.strip() for c in spec.split(',') if c.strip()]
+    wanted = [*country_languages[:1], 'en'] if spec == 'auto' else [c.strip() for c in spec.split(',')]
     languages: list[str | None] = []
     for code in wanted:
         if code and profile.templates(code) and code not in languages:

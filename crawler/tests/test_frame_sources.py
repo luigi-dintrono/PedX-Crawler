@@ -85,15 +85,15 @@ def test_auto_sampler_falls_back_once_and_stays_on_thumbnails(capsys):
     assert auto.sample('v2', 'u', 600)[0].path == 'thumbnails.jpg'
     assert stream.calls == 1  # not retried for the second video
     assert auto.last_source == 'thumbnails' and auto.stream_blocked
-    assert capsys.readouterr().out.count('Note: YouTube refused the media stream') == 1
+    assert capsys.readouterr().out.count('Note: the video stream is unavailable') == 1
     auto.cleanup('v1')
     assert stream.cleaned == ['v1', 'v1'] and thumbs.cleaned == ['v1']
 
 
 def test_auto_sampler_does_not_mask_other_failures():
-    stream = _Stub('stream', error=fc.SamplingError('ffmpeg not found'))
+    stream = _Stub('stream', error=fc.SamplingError('Video unavailable'))
     auto = fc.AutoSampler(stream, _Stub('thumbnails'))
-    with pytest.raises(fc.SamplingError, match='ffmpeg not found'):
+    with pytest.raises(fc.SamplingError, match='Video unavailable'):
         auto.sample('v', 'u', 600)
     assert not auto.stream_blocked
 

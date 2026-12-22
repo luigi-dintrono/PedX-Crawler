@@ -8,7 +8,7 @@ import sys
 import types
 
 import pytest
-from conftest import FakeYouTube, make_details, make_search_item
+from conftest import FakeYouTube, http_error, make_details, make_search_item
 
 TERM = "London driving 4K"  # dashcam profile, English (GB's primary language)
 
@@ -146,3 +146,45 @@ def test_filter_init_failure_aborts(pedx, tmp_path, monkeypatch):
         )
     assert exc.value.code == 1
     assert fake.counter['search'] == 0
+
+
+@pytest.mark.parametrize(
+    'args',
+    [
+        ['--per-city', '0'],
+        ['--max-pages-per-city', '0'],
+        ['--frames', '0'],
+        ['--threshold', '7'],
+        ['--since', '2025-01-01', '--until', '2024-01-01'],
+        ['--min-duration', '600', '--max-duration', '60'],
+        ['--languages', 'ja,klingon'],
+    ],
+)
+def test_useless_argument_values_are_rejected_before_spending_quota(pedx, tmp_path, monkeypatch, args):
+    fake = FakeYouTube({}, {})
+    with pytest.raises(SystemExit) as exc:
+        _run_main(pedx, monkeypatch, fake, ['prog', '--api-key', 'x', '--cities-file', str(_cities(tmp_path)), *args])
+    assert exc.value.code == 2 and fake.counter['search'] == 0
+
+
+def test_append_to_incompatible_file_still_excludes_its_videos(pedx, tmp_path, monkeypatch):
+    out = tmp_path / 'out.csv'
+    out.write_text('id,city,name\nv1,London,old\n', encoding='utf-8')  # columns in a foreign order
+    table = {(TERM, None): {'items': [make_search_item('v1'), make_search_item('v2')]}}
+    fake = FakeYouTube(table, {v: make_details(v) for v in ['v1', 'v2']})
+    argv = ['prog', '--api-key', 'x', '--cities-file', str(_cities(tmp_path)), '--output', str(out), '--append']
+    _run_main(pedx, monkeypatch, fake, argv)
+    assert [r['id'] for r in _read(tmp_path / 'out_1.csv')] == ['v2']
+
+
+def test_rejected_key_aborts_after_the_first_city(pedx, tmp_path, monkeypatch, capsys):
+    class Denied(FakeYouTube):
+        def search(self):
+            self.counter['search'] += 1
+            raise http_error(403, 'accessNotConfigured')
+
+    fake = Denied({}, {})
+    argv = ['prog', '--api-key', 'x', '--output', str(tmp_path / 'o.csv')]
+    with pytest.raises(SystemExit):
+        _run_main(pedx, monkeypatch, fake, [*argv, '--cities-file', str(_cities(tmp_path, 'London,GB\nParis,FR\n'))])
+    assert fake.counter['search'] == 1 and 'ABORTING' in capsys.readouterr().out

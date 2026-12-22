@@ -1,16 +1,19 @@
 """Shared pytest helpers for the PedX crawler tests.
 
-The modules under test have hyphenated filenames and heavy optional deps
-(googleapiclient, ultralytics, torch, ...). We load them via importlib and stub
-the externals so the suite runs fast with only pytest + the stdlib installed.
+The crawler has a hyphenated filename and the visual filters import heavy ML packages. The
+modules are loaded via importlib and the ML packages are stubbed, so the suite needs only the
+core and `dev` dependencies, no model weights and no network.
 """
 
 import importlib.util
+import json
 import sys
 import types
 from pathlib import Path
 
+import httplib2
 import pytest
+from googleapiclient.errors import HttpError
 
 CRAWLER_DIR = Path(__file__).resolve().parent.parent
 REPO_ROOT = CRAWLER_DIR.parent
@@ -20,12 +23,21 @@ if str(CRAWLER_DIR) not in sys.path:
     sys.path.insert(0, str(CRAWLER_DIR))
 
 
-def _stub(name, **attrs):
+def _stub(monkeypatch, name, **attrs):
+    """Fake module for one test. A fake torch left in sys.modules breaks a later scipy import,
+    which made the suite pass or fail depending on test order."""
     module = types.ModuleType(name)
     for key, value in attrs.items():
         setattr(module, key, value)
-    sys.modules[name] = module
+    monkeypatch.setitem(sys.modules, name, module)
     return module
+
+
+def http_error(status, reason):
+    """The HttpError the Google client raises for a YouTube API error response."""
+    body = {'error': {'code': status, 'message': reason, 'errors': [{'reason': reason, 'message': reason}]}}
+    response = httplib2.Response({'status': status, 'content-type': 'application/json'})
+    return HttpError(response, json.dumps(body).encode(), uri='https://youtube.googleapis.com/youtube/v3/search')
 
 
 def _load_path(path, module_name):
@@ -41,13 +53,12 @@ def _load(filename, module_name):
 
 
 @pytest.fixture
-def pedx():
-    """The crawler module, with googleapiclient/dotenv stubbed out."""
-    _stub('googleapiclient')
-    _stub('googleapiclient.discovery', build=lambda *a, **k: None)
-    _stub('googleapiclient.errors', HttpError=type('HttpError', (Exception,), {}))
-    _stub('dotenv', load_dotenv=lambda *a, **k: None)
-    return _load('pedx-crawler.py', 'pedx_under_test')
+def pedx(monkeypatch):
+    """The crawler module. No test may read a real .env file or reach the network."""
+    module = _load('pedx-crawler.py', 'pedx_under_test')
+    monkeypatch.setattr(module, 'load_dotenv', lambda *a, **k: None)
+    monkeypatch.setattr(module, 'build', lambda *a, **k: None)
+    return module
 
 
 @pytest.fixture
@@ -95,17 +106,18 @@ class FakeYOLO:
 
 
 @pytest.fixture
-def yolo_filter():
+def yolo_filter(monkeypatch):
     """The YOLO filter module, with ultralytics stubbed by FakeYOLO."""
     FakeYOLO.script = []
-    _stub('ultralytics', YOLO=FakeYOLO)
+    _stub(monkeypatch, 'ultralytics', YOLO=FakeYOLO)
     return _load('video_quality_filter_yolo.py', 'yolo_under_test')
 
 
 @pytest.fixture
-def internvl3_filter():
+def internvl3_filter(monkeypatch):
     """The InternVL3 filter module, with torch/transformers stubbed (no weights)."""
     _stub(
+        monkeypatch,
         'torch',
         bfloat16='bfloat16',
         float32='float32',
@@ -126,6 +138,7 @@ def internvl3_filter():
             return [len(text.strip())]  # deterministic: every 'yes' -> 3, every 'no' -> 2
 
     _stub(
+        monkeypatch,
         'transformers',
         AutoProcessor=types.SimpleNamespace(
             from_pretrained=lambda *a, **k: types.SimpleNamespace(tokenizer=_FakeTokenizer())
@@ -142,7 +155,7 @@ class _Req:
     def __init__(self, resp):
         self._resp = resp
 
-    def execute(self):
+    def execute(self, num_retries=0):
         return self._resp
 
 

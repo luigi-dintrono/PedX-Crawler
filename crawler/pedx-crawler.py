@@ -14,8 +14,7 @@ import html
 import os
 import re
 import sys
-import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -34,6 +33,7 @@ from filter_common import COMMON_NEGATIVE_KEYWORDS, FilterResult, MetadataFilter
 from gazetteer import Gazetteer
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
+from googleapiclient.http import HttpRequest, build_http
 from provenance import DecisionLog, environment_info, new_run_id, redact_argv, utc_now, write_manifest
 from search_profiles import PROFILES, VALID_DEFINITIONS, VALID_DURATIONS, SearchStream, build_streams, resolve_languages
 
@@ -82,10 +82,38 @@ CSV_FIELDNAMES = [
     'filter_score',
     'run_id',
     'frame_source',
-] + CONTRACT_FIELDS
+    *CONTRACT_FIELDS,
+]
 
 SEARCH_PAGE_SIZE = 50  # search.list maximum; a page costs 100 units whatever its size
 DETAIL_PARTS = 'snippet,contentDetails,statistics,recordingDetails'  # 1 unit per 50 ids
+
+
+API_RETRIES = 3  # exponential backoff by the client library: 5xx, 429, 403 rateLimitExceeded, network
+
+
+def build_youtube(api_key: str):
+    """YouTube Data API client that sends the key as a header instead of a `key=` URL parameter.
+
+    The client library puts the request URL into every HttpError message and retry warning,
+    so a key in the URL ends up on the console and in saved logs.
+    """
+
+    def keyed_request(*args, headers=None, **kwargs):
+        return HttpRequest(*args, headers={**(headers or {}), 'X-Goog-Api-Key': api_key}, **kwargs)
+
+    return build('youtube', 'v3', http=build_http(), requestBuilder=keyed_request)
+
+
+def is_quota_error(error: HttpError) -> bool:
+    return 'quotaExceeded' in str(error)
+
+
+def stops_the_run(error: HttpError) -> bool:
+    """Errors every later request would hit too: spent quota, or a key that is invalid or not allowed."""
+    if 'ateLimitExceeded' in str(error):  # still throttled after the retries, but it will recover
+        return False
+    return is_quota_error(error) or error.status_code in (401, 403) or 'API key not valid' in str(error)
 
 
 class QuotaTracker:
@@ -147,9 +175,7 @@ def interleave(pages: list[list[Candidate]]) -> list[Candidate]:
     stream (language / duration bucket) gets priority within a sampling round."""
     out = []
     for i in range(max((len(p) for p in pages), default=0)):
-        for page in pages:
-            if i < len(page):
-                out.append(page[i])
+        out.extend(page[i] for page in pages if i < len(page))
     return out
 
 
@@ -172,7 +198,7 @@ class YouTubeDiscovery:
         max_consecutive_errors: int = 5,
         on_accept=None,
     ):
-        self.youtube = youtube if youtube is not None else build('youtube', 'v3', developerKey=api_key)
+        self.youtube = youtube if youtube is not None else build_youtube(api_key)
         self.quota_tracker = quota_tracker or QuotaTracker()
         self.metadata_filter = metadata_filter
         self.visual_filter = visual_filter
@@ -190,33 +216,6 @@ class YouTubeDiscovery:
         self.city_context = {}
         self.quota_stopped = False
         self.had_errors = False
-
-    def _execute_with_retry(self, request, what: str, max_retries: int = 3):
-        """Execute an API request, retrying transient (5xx / network) errors with
-        exponential backoff. quotaExceeded is never retried (it will not recover)."""
-        delay = 1.0
-        for attempt in range(max_retries + 1):
-            try:
-                return request.execute()
-            except HttpError as e:
-                if "quotaExceeded" in str(e):
-                    raise
-                status = getattr(getattr(e, 'resp', None), 'status', None)
-                if status in (500, 502, 503, 504) and attempt < max_retries:
-                    print(
-                        f"  Transient API error ({status}) on {what}; retry {attempt + 1}/{max_retries} in {delay:.0f}s"
-                    )
-                    time.sleep(delay)
-                    delay *= 2
-                    continue
-                raise
-            except (TimeoutError, ConnectionError, OSError) as e:
-                if attempt < max_retries:
-                    print(f"  Network error on {what}: {e}; retry {attempt + 1}/{max_retries} in {delay:.0f}s")
-                    time.sleep(delay)
-                    delay *= 2
-                    continue
-                raise
 
     # --- search ---------------------------------------------------------------
 
@@ -304,10 +303,9 @@ class YouTubeDiscovery:
         if stream.page_token:
             params['pageToken'] = stream.page_token
         try:
-            response = self._execute_with_retry(self.youtube.search().list(**params), f"search {stream.label()}")
+            response = self.youtube.search().list(**params).execute(num_retries=API_RETRIES)
         except HttpError as e:
-            if "quotaExceeded" in str(e):
-                print(f"  QUOTA EXCEEDED on {stream.label()}. Wait for the daily reset or request more quota.")
+            if stops_the_run(e):
                 raise
             print(f"  Error searching {stream.label()}: {e}")
             self.had_errors = True
@@ -566,18 +564,19 @@ class YouTubeDiscovery:
             if not chunk:
                 continue
             try:
-                response = self._execute_with_retry(
-                    self.youtube.videos().list(part=DETAIL_PARTS, id=','.join(chunk)), 'videos.list details'
-                )
+                request = self.youtube.videos().list(part=DETAIL_PARTS, id=','.join(chunk))
+                response = request.execute(num_retries=API_RETRIES)
                 self.quota_tracker.add_video_details_request()  # 1 unit per call
                 for item in response.get('items', []):
                     details[item['id']] = item
             except HttpError as e:
-                if "quotaExceeded" in str(e):
+                if stops_the_run(e):
                     raise  # stop the run instead of quietly continuing to spend quota
                 print(f"Error getting video details batch: {e}")
+                self.had_errors = True  # up to 50 candidates were never examined
             except Exception as e:
                 print(f"Error getting video details batch: {e}")
+                self.had_errors = True
         return details
 
     @staticmethod
@@ -625,25 +624,30 @@ class CityPlan:
 
 
 def load_cities(file_path: str) -> list[CityEntry]:
-    """Load cities from a text file: one `City`, `City,CC` or `City,CC,Local name` per
-    line ('#' comments). The local name is used in non-English search queries."""
+    """Load cities from a CSV-style text file, one city per line ('#' starts a comment):
+
+        City[,CC[,Local name[,admin1 code[,GeoNames ID]]]]
+
+    Quote names that contain a comma ("Washington, D.C.",US). The local name is used in
+    non-English search queries.
+    """
     entries = []
     try:
-        with open(file_path, encoding='utf-8-sig') as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith('#'):
-                    continue
-                parts = [p.strip() for p in line.split(',')]
-                entries.append(
-                    CityEntry(
-                        name=parts[0],
-                        country_code=(parts[1].upper() if len(parts) > 1 and parts[1] else None),
-                        local_name=(parts[2] if len(parts) > 2 and parts[2] else None),
-                        admin1_code=(parts[3] if len(parts) > 3 and parts[3] else None),
-                        geonameid=(int(parts[4]) if len(parts) > 4 and parts[4] else None),
-                    )
+        with open(file_path, encoding='utf-8-sig', newline='') as f:
+            lines = [line for line in f if line.strip() and not line.lstrip().startswith('#')]
+        for row in csv.reader(lines, skipinitialspace=True):
+            name, cc, local, admin1, geo = (*(cell.strip() for cell in row), '', '', '', '')[:5]
+            if not name:
+                raise ValueError(f"no city name in line {','.join(row)!r}")
+            entries.append(
+                CityEntry(
+                    name=name,
+                    country_code=cc.upper() or None,
+                    local_name=local or None,
+                    admin1_code=admin1 or None,
+                    geonameid=int(geo) if geo else None,
                 )
+            )
     except FileNotFoundError:
         print(f"Error: Cities file not found at {file_path}")
         sys.exit(1)
@@ -657,6 +661,12 @@ def plan_city(
     entry: CityEntry, gazetteer: Gazetteer, profile, language_spec: str, durations: list[str], all_terms: bool
 ) -> CityPlan:
     """Resolve a city's country/language and build its search streams."""
+    if entry.country_code and gazetteer.available:
+        # YouTube rejects every search with an unknown regionCode, so catch 'UK' or 'FRANCE' here.
+        iso2 = gazetteer.country_code(entry.country_code)
+        if not iso2:
+            raise ValueError(f"unknown country code '{entry.country_code}' for city '{entry.name}'")
+        entry = replace(entry, country_code=iso2)
     city_info = gazetteer.resolve_city(entry.name, entry.country_code, entry.admin1_code, entry.geonameid)
     if entry.country_code:
         cc, source = entry.country_code, 'cities_file'
@@ -1020,8 +1030,8 @@ def print_plan(
         min_pages = 1 if sampling == 'greedy' else min(n, max_pages)
         total_min += min_pages * 100
         total_max += max_pages * 100
-        note = ' (AMBIGUOUS name - add the country code)' if plan.ambiguous else ''
-        langs = ','.join(l or '-' for l in plan.languages)
+        note = ' (AMBIGUOUS name - add an admin1 code or GeoNames ID)' if plan.ambiguous else ''
+        langs = ','.join(lang or '-' for lang in plan.languages)
         print(
             f"  {plan.entry.name} [{plan.country_code} via {plan.country_code_source}{note}; "
             f"languages {langs}; {n} stream(s)]"
@@ -1034,12 +1044,37 @@ def print_plan(
     )
 
 
+def validate_args(parser: argparse.ArgumentParser, args, profile) -> None:
+    """Reject values that would otherwise spend quota on a run that cannot return anything useful."""
+    for flag in ('per_city', 'max_results', 'max_pages_per_city', 'frames'):
+        value = getattr(args, flag)
+        if value is not None and value < 1:
+            parser.error(f"--{flag.replace('_', '-')} must be at least 1 (got {value})")
+    for flag in ('threshold', 'yolo_conf'):
+        value = getattr(args, flag)
+        if value is not None and not 0 <= value <= 1:
+            parser.error(f"--{flag.replace('_', '-')} must be between 0 and 1 (got {value})")
+    if args.until and convert_date_to_iso(args.since) >= convert_date_to_iso(args.until):
+        parser.error(f"--since ({args.since}) must be before --until ({args.until})")
+    if args.min_duration and args.max_duration and args.min_duration > args.max_duration:
+        parser.error(f"--min-duration ({args.min_duration}) exceeds --max-duration ({args.max_duration})")
+    if args.languages not in ('auto', 'none'):
+        unknown = [c.strip() for c in args.languages.split(',') if not profile.templates(c.strip())]
+        if unknown:
+            parser.error(
+                f"--languages: the {profile.name} profile has no query templates for {', '.join(unknown)}; "
+                f"available: {', '.join(sorted(profile.terms))}"
+            )
+
+
 def main():
     """Main entry point."""
-    args = build_parser().parse_args()
+    parser = build_parser()
+    args = parser.parse_args()
     load_dotenv()
 
     profile = PROFILES[args.profile]
+    validate_args(parser, args, profile)
     durations = (
         parse_choice_list(args.video_duration, VALID_DURATIONS, '--video-duration')
         if args.video_duration
@@ -1074,10 +1109,14 @@ def main():
             "Warning: geonamescache is not installed; cities without a country code stay "
             "UNKNOWN and queries are English-only. Install it with: pip install geonamescache"
         )
-    plans = [
-        plan_city(entry, gazetteer, profile, args.languages, durations, args.use_multiple_search)
-        for entry in load_cities(args.cities_file)
-    ]
+    try:
+        plans = [
+            plan_city(entry, gazetteer, profile, args.languages, durations, args.use_multiple_search)
+            for entry in load_cities(args.cities_file)
+        ]
+    except ValueError as e:
+        print(f"Error in {args.cities_file}: {e}")
+        sys.exit(1)
 
     negative = COMMON_NEGATIVE_KEYWORDS + profile.negative_keywords
     metadata_desc = (
@@ -1221,8 +1260,8 @@ def main():
     manifest['output_csv'] = actual_output_path
     write_manifest(manifest_path, manifest)
     exclude_paths = list(args.exclude_existing or [])
-    if args.append and os.path.exists(args.output):
-        exclude_paths.append(actual_output_path)  # appending is idempotent
+    if args.append:  # appending is idempotent, also when an incompatible file was diverted
+        exclude_paths += {args.output, actual_output_path}
     global_seen = load_seen_ids(exclude_paths)
     if global_seen:
         print(f"Excluding {len(global_seen):,} already-known video ID(s) from prior CSV(s)")
@@ -1318,13 +1357,16 @@ def main():
                 status = 'visual_filter_failed'
                 break
             except HttpError as e:
-                if "quotaExceeded" in str(e):
+                if is_quota_error(e):
                     print(f"QUOTA EXCEEDED: Stopping search. {quota_tracker.get_status()}")
                     print("Please wait 24 hours for quota reset or request quota increase.")
                     status = 'quota_exceeded'
                     break
                 print(f"Error searching videos for {city}: {e}")
                 status = 'error'
+                if stops_the_run(e):
+                    print("ABORTING: the API rejected the key or project, so every later search would fail too.")
+                    break
             except Exception as e:
                 print(f"Error searching videos for {city}: {e}")
                 status = 'error'

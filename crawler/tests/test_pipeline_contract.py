@@ -4,7 +4,7 @@ import csv
 import json
 
 import pytest
-from conftest import FakeYouTube, discovery_row, make_details, make_search_item, write_discovery_csv
+from conftest import FakeYouTube, discovery_row, http_error, make_details, make_search_item, write_discovery_csv
 from contracts import city_identity
 from filter_common import FilterResult
 from provenance import redact_argv
@@ -246,7 +246,7 @@ def test_duplicate_existing_video_assignments_fail_without_writing(bridge, monke
     rows.append({**rows[0], 'city': 'London'})
     bridge.write_csv_atomic(str(tmp_path / duplicate_file), list(rows[0]), rows)
     before = {name: (tmp_path / name).read_bytes() for name in ('mapping.csv', 'queue.csv')}
-    with pytest.raises(ValueError, match='(Ambiguous mapped|Duplicate queued) video'):
+    with pytest.raises(ValueError, match=r'(Ambiguous mapped|Duplicate queued) video'):
         bridge_run(bridge, monkeypatch, tmp_path, discovery)
     assert all((tmp_path / name).read_bytes() == content for name, content in before.items())
 
@@ -308,7 +308,7 @@ def test_accepted_rows_survive_mid_city_abort(pedx, monkeypatch, tmp_path, stop)
                 if stop == 'interrupt':
                     raise KeyboardInterrupt()
                 if stop == 'quota':
-                    raise pedx.HttpError('quotaExceeded')
+                    raise http_error(403, 'quotaExceeded')
                 return FilterResult(False, 'visual', 'network unavailable', error=True)
             return FilterResult(True, 'visual', 'street frame', score=1.0)
 

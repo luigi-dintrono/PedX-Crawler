@@ -140,14 +140,69 @@ def test_sample_access_denied_when_probe_refused(tmp_path, upstream, monkeypatch
         s.sample('abc', 'u', 600)
 
 
-def test_sample_resolve_failure(tmp_path, monkeypatch):
-    def boom(*a, **k):
-        raise RuntimeError('Sign in to confirm you are not a bot')
+def _raising(error):
+    def resolve(*args, **kwargs):
+        raise error
 
-    monkeypatch.setattr(va, 'resolve_stream', boom)
+    return resolve
+
+
+@pytest.mark.parametrize('message,shown', [('Video unavailable. Removed by uploader', 'Removed'), ('', 'RuntimeError')])
+def test_sample_resolve_failure(tmp_path, monkeypatch, message, shown):
+    monkeypatch.setattr(va, 'resolve_stream', _raising(RuntimeError(message)))
     s = fc.FrameSampler(temp_dir=str(tmp_path), n_frames=2, js_runtime=None)
-    with pytest.raises(fc.SamplingError, match='could not resolve a stream'):
+    with pytest.raises(fc.SamplingError, match=f'could not resolve a stream.*{shown}') as exc:
         s.sample('abc', 'u', 600)
+    assert not isinstance(exc.value, fc.StreamUnavailableError)  # one bad video, not a blocked run
+
+
+@pytest.mark.parametrize(
+    'error',
+    [
+        RuntimeError("ERROR: [youtube] abc: Sign in to confirm you're not a bot."),
+        RuntimeError('ERROR: unable to download API page: HTTP Error 429: Too Many Requests'),
+        ModuleNotFoundError("No module named 'yt_dlp'"),
+    ],
+)
+def test_blocked_or_missing_ytdlp_falls_back_to_thumbnails(tmp_path, monkeypatch, error):
+    class Thumbs:
+        source = 'thumbnails'
+
+        def sample(self, *args):
+            return ['thumbnail frame']
+
+    monkeypatch.setattr(va, 'resolve_stream', _raising(error))
+    auto = fc.AutoSampler(fc.FrameSampler(temp_dir=str(tmp_path), js_runtime=None), Thumbs())
+    assert auto.sample('abc', 'u', 600) == ['thumbnail frame'] and auto.stream_blocked
+
+
+def test_missing_ffmpeg_makes_the_stream_unavailable(tmp_path, monkeypatch):
+    monkeypatch.setattr(va, 'resolve_stream', lambda *a, **k: va.Stream('https://m/x.m3u8', is_hls=True))
+    monkeypatch.setattr(fc.subprocess, 'run', _raising(FileNotFoundError('ffmpeg')))
+    s = fc.FrameSampler(temp_dir=str(tmp_path), js_runtime=None)
+    with pytest.raises(fc.StreamUnavailableError, match='ffmpeg is not installed'):
+        s.sample('abc', 'u', 600)
+
+
+def test_hls_streams_are_read_directly_and_tolerate_a_minority_of_failures(tmp_path, monkeypatch):
+    stream = va.Stream('https://manifest/x.m3u8', headers={'User-Agent': 'UA'}, is_hls=True)
+    monkeypatch.setattr(va, 'resolve_stream', lambda *a, **k: stream)
+    failing = {'90.0'}
+
+    def fake_ffmpeg(cmd, **kw):
+        assert cmd[cmd.index('-i') + 1] == stream.url and 'User-Agent: UA' in cmd[cmd.index('-headers') + 1]
+        if cmd[cmd.index('-ss') + 1] in failing:
+            raise fc.subprocess.TimeoutExpired(cmd, 1)
+        with open(cmd[-1], 'wb') as f:
+            f.write(b'jpg')
+        return _Proc()
+
+    monkeypatch.setattr(fc.subprocess, 'run', fake_ffmpeg)
+    s = fc.FrameSampler(temp_dir=str(tmp_path), n_frames=5, js_runtime=None)
+    assert [f.timestamp for f in s.sample('abc', 'u', 900)] == [270.0, 450.0, 630.0, 810.0]
+    failing.update({'270.0', '450.0'})
+    with pytest.raises(fc.SamplingError, match=r'only 2 of 5 frames.*timed out'):
+        s.sample('abc', 'u', 900)
 
 
 def test_sample_ffmpeg_failure_reports_last_error(tmp_path, upstream, monkeypatch):

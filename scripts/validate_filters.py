@@ -34,8 +34,9 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from statistics import median
 
+csv.field_size_limit(2**31 - 1)  # mapping.csv's video_provenance cells exceed the default
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'crawler'))
-import filter_common as fc
+import filter_common as fc  # noqa: E402
 
 NEGATIVE_QUERIES = {
     'easy:vlog': 'morning routine vlog',
@@ -63,6 +64,18 @@ DASHCAM_EXTRA_NEGATIVES = ('drone', 'cab ride', 'cockpit', 'train ride')
 
 def _path(out_dir, name):
     return os.path.join(out_dir, name)
+
+
+def read_json(path):
+    with open(path, encoding='utf-8') as f:
+        return json.load(f)
+
+
+def write_json(path, data, indent=None):
+    """Write to a temporary file first, so an interrupted run cannot truncate its own state."""
+    with open(path + '.tmp', 'w', encoding='utf-8') as f:
+        json.dump(data, f, ensure_ascii=False, indent=indent)
+    os.replace(path + '.tmp', path)
 
 
 def _youtube():
@@ -114,14 +127,15 @@ def _download_thumbnails(videos, out_dir, workers=4):
 # ---------------------------------------------------------------------------- collect
 def cmd_collect(args):
     os.makedirs(args.out_dir, exist_ok=True)
-    rows = list(csv.DictReader(open(args.mapping, encoding='utf-8-sig')))
+    with open(args.mapping, encoding='utf-8-sig', newline='') as f:
+        rows = list(csv.DictReader(f))
     ids = [v.strip() for r in rows for v in r['videos'].strip('[]').split(',') if v.strip()]
     random.Random(args.seed).shuffle(ids)
     items = {v: {'label': 1, 'group': 'curated'} for v in ids[: args.n_pos]}
 
     cache = _path(args.out_dir, 'negatives_search.json')
     if os.path.exists(cache):
-        negatives = json.load(open(cache, encoding='utf-8'))
+        negatives = read_json(cache)
         print(f'{len(negatives)} negatives loaded from cache (no API calls)')
     else:
         yt = _youtube()
@@ -143,7 +157,7 @@ def cmd_collect(args):
                 vid = it['id']['videoId']
                 if vid not in items and vid not in negatives:
                     negatives[vid] = {'label': 0, 'group': group, 'query': q}
-        json.dump(negatives, open(cache, 'w', encoding='utf-8'), ensure_ascii=False)
+        write_json(cache, negatives)
     items.update(negatives)
 
     frames = _download_thumbnails(items, args.out_dir)
@@ -162,16 +176,16 @@ def cmd_collect(args):
                 projection=cd.get('projection', ''),
             )
     items = {v: m for v, m in items.items() if 'name' in m}
-    json.dump(items, open(_path(args.out_dir, 'set.json'), 'w', encoding='utf-8'), ensure_ascii=False)
+    write_json(_path(args.out_dir, 'set.json'), items)
     pos = sum(m['label'] for m in items.values())
     print(f'set.json: {pos} positives, {len(items) - pos} negatives')
 
 
 # ---------------------------------------------------------------------------- score
 def cmd_score(args):
-    items = json.load(open(_path(args.out_dir, 'set.json'), encoding='utf-8'))
+    items = read_json(_path(args.out_dir, 'set.json'))
     out_path = _path(args.out_dir, 'scores.json')
-    scores = json.load(open(out_path, encoding='utf-8')) if os.path.exists(out_path) else {}
+    scores = read_json(out_path) if os.path.exists(out_path) else {}
 
     from video_quality_filter_yolo import VideoQualityFilter
 
@@ -213,9 +227,9 @@ def cmd_score(args):
             s, _ = ivl.score_frames(frames)
             rec['internvl'] = sum(s) / len(s)
         if n % 25 == 0:
-            json.dump(scores, open(out_path, 'w'))
+            write_json(out_path, scores)
             print(f'  {n}/{len(order)}', flush=True)
-    json.dump(scores, open(out_path, 'w'))
+    write_json(out_path, scores)
     print(f'scores.json: {len(scores)} videos')
 
 
@@ -281,8 +295,8 @@ def build_report(items, scores, ivl_threshold=0.5, yolo_threshold=0.5):
 
 
 def cmd_report(args):
-    items = json.load(open(_path(args.out_dir, 'set.json'), encoding='utf-8'))
-    scores = json.load(open(_path(args.out_dir, 'scores.json'), encoding='utf-8'))
+    items = read_json(_path(args.out_dir, 'set.json'))
+    scores = read_json(_path(args.out_dir, 'scores.json'))
     rep = build_report(items, scores, args.internvl3_threshold, args.yolo_threshold)
     print(f"{rep['n_positives']} curated positives, {rep['n_negatives']} query-defined negatives\n")
     print(f'{"configuration":30}{"sensitivity (curated kept)":36}{"specificity (negatives rejected)":36}')
@@ -291,7 +305,7 @@ def cmd_report(args):
     print('\nNegatives rejected, by group:')
     for g, d in rep['by_group'].items():
         print(f'  {g:18}' + '  '.join(f'{n.split(" (")[0]}: {k}/{tot}' for n, (k, tot) in d.items()))
-    json.dump(rep, open(_path(args.out_dir, 'report.json'), 'w'), indent=2)
+    write_json(_path(args.out_dir, 'report.json'), rep, indent=2)
 
 
 # ---------------------------------------------------------------------------- brightness
@@ -299,7 +313,7 @@ def cmd_brightness(args):
     os.makedirs(args.out_dir, exist_ok=True)
     cache = _path(args.out_dir, 'brightness_titles.json')
     if os.path.exists(cache):
-        titles = json.load(open(cache, encoding='utf-8'))
+        titles = read_json(cache)
     else:
         yt, titles = _youtube(), {}
         for q in BRIGHTNESS_QUERIES:
@@ -316,7 +330,7 @@ def cmd_brightness(args):
                 .execute()
             )
             titles.update({it['id']['videoId']: it['snippet']['title'] for it in resp['items']})
-        json.dump(titles, open(cache, 'w', encoding='utf-8'), ensure_ascii=False)
+        write_json(cache, titles)
     labels = {}
     for vid, title in titles.items():
         n, d = bool(NIGHT_CUE.search(title)), bool(DAY_CUE.search(title))
@@ -326,12 +340,12 @@ def cmd_brightness(args):
     data = [(labels[v], median(fc.frame_luma(p) for p in fs)) for v, fs in frames.items() if len(fs) >= 2]
     print(
         f'{len(data)} videos with an unambiguous title cue '
-        f'({sum(1 for l, _ in data if l == "night")} night, {sum(1 for l, _ in data if l == "day")} day)'
+        f'({sum(1 for label, _ in data if label == "night")} night, {sum(1 for label, _ in data if label == "day")} day)'
     )
     for nmax, dmin in ((fc.NIGHT_MAX_LUMA, fc.DAY_MIN_LUMA), (55, 80)):
         print(f'thresholds night<={nmax:g}, day>={dmin:g}:')
         for lab in ('night', 'day'):
-            vals = [m for l, m in data if l == lab]
+            vals = [m for label, m in data if label == lab]
             pred = ['night' if m <= nmax else 'day' if m >= dmin else 'unknown' for m in vals]
             print(
                 f'  title says {lab:5}: '

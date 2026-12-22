@@ -3,7 +3,7 @@
 import csv
 
 import pytest
-from conftest import FakeYouTube, make_details, make_search_item
+from conftest import FakeYouTube, http_error, make_details, make_search_item
 
 TERM = "London driving 4K"
 
@@ -69,8 +69,8 @@ def test_quota_exceeded_in_details_propagates(pedx):
     class _QuotaVideos:
         def list(self, part, id):
             class _R:
-                def execute(self_inner):
-                    raise pedx.HttpError("quotaExceeded")
+                def execute(self_inner, num_retries=0):
+                    raise http_error(403, 'quotaExceeded')
 
             return _R()
 

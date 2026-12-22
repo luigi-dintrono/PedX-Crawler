@@ -38,6 +38,7 @@ Usage:
 """
 
 import argparse
+import contextlib
 import csv
 import json
 import math
@@ -51,6 +52,10 @@ from contracts import CONTRACT_FIELDS, IDENTITY_FIELDS, contract_values
 from gazetteer import Gazetteer
 
 UNKNOWN_TIME_OF_DAY = -1
+# video_provenance holds one JSON object per video of a city and passes csv's default limit of
+# 131,072 characters per field at roughly 190 videos. 2**31 - 1 is the largest value that fits
+# the C long this setting uses on Windows.
+csv.field_size_limit(2**31 - 1)
 VIDEO_EVIDENCE_FIELDS = [
     'published_at',
     'search_profile',
@@ -67,44 +72,42 @@ VIDEO_EVIDENCE_FIELDS = [
     'longitude',
 ]
 
-MAPPING_HEADER = (
-    [
-        'id',
-        'city',
-        'state',
-        'country',
-        'iso3',
-        'continent',
-        'lat',
-        'lon',
-        'gmp',
-        'population_city',
-        'population_country',
-        'traffic_mortality',
-        'literacy_rate',
-        'avg_height',
-        'med_age',
-        'gini',
-        'traffic_index',
-        'videos',
-        'time_of_day',
-        'start_time',
-        'end_time',
-        'vehicle_type',
-        'upload_date',
-        'fps_list',
-        'channel',
-    ]
-    + ['country_code']
-    + CONTRACT_FIELDS
-    + ['video_provenance']
-)
+MAPPING_HEADER = [
+    'id',
+    'city',
+    'state',
+    'country',
+    'iso3',
+    'continent',
+    'lat',
+    'lon',
+    'gmp',
+    'population_city',
+    'population_country',
+    'traffic_mortality',
+    'literacy_rate',
+    'avg_height',
+    'med_age',
+    'gini',
+    'traffic_index',
+    'videos',
+    'time_of_day',
+    'start_time',
+    'end_time',
+    'vehicle_type',
+    'upload_date',
+    'fps_list',
+    'channel',
+    'country_code',
+    *CONTRACT_FIELDS,
+    'video_provenance',
+]
 
-MAPPING_ONE_EACH_HEADER = (
-    ['id', 'name', 'city', 'video', 'time_of_day', 'start_time', 'end_time', 'downloaded', 'finished', 'country_code']
-    + CONTRACT_FIELDS
-    + VIDEO_EVIDENCE_FIELDS
-)
+MAPPING_ONE_EACH_HEADER = [
+    *('id', 'name', 'city', 'video', 'time_of_day', 'start_time', 'end_time', 'downloaded', 'finished', 'country_code'),
+    *CONTRACT_FIELDS,
+    *VIDEO_EVIDENCE_FIELDS,
+]
 
 
 def clean_city_slug(city):
@@ -242,6 +245,17 @@ def read_csv_rows(path):
         return list(csv.DictReader(f))
 
 
+def load_provenance(entry):
+    """The row's video_provenance cell as {video id: evidence object}."""
+    try:
+        provenance = json.loads(entry.get('video_provenance') or '{}')
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"Invalid video_provenance for city {entry.get('city')!r}") from e
+    if not isinstance(provenance, dict) or not all(isinstance(v, dict) for v in provenance.values()):
+        raise ValueError('video_provenance must contain objects keyed by video ID')
+    return provenance
+
+
 def mapped_video_metadata(entry, vid):
     """Recover one queued job from an existing mapping, without rediscovering it.
 
@@ -252,12 +266,7 @@ def mapped_video_metadata(entry, vid):
     """
     videos = parse_bracketed(entry.get('videos'))
     index = videos.index(vid)
-    try:
-        provenance = json.loads(entry.get('video_provenance') or '{}')
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"Invalid video_provenance for city {entry.get('city')!r}") from exc
-    if not isinstance(provenance, dict) or not isinstance(provenance.get(vid, {}), dict):
-        raise ValueError('video_provenance must contain objects keyed by video ID')
+    provenance = load_provenance(entry)
     recovered = {key: entry.get(key, '') for key in IDENTITY_FIELDS}
     # City-level verification must never be copied to an individual video.
     for key in ('verified_city_id', 'eligibility_status', 'location_verification_source'):
@@ -318,10 +327,8 @@ def main():
     if args.append and os.path.exists(args.out_mapping_one_each):
         one_each_rows = read_csv_rows(args.out_mapping_one_each)
         for r in one_each_rows:
-            try:
+            with contextlib.suppress(ValueError):
                 next_id = max(next_id, int(r.get('id', 0)) + 1)
-            except ValueError:
-                pass
             m = re.match(r'(.*?)(\d+)$', r.get('name', ''))
             if m:
                 slug, n = m.group(1), int(m.group(2))
@@ -494,19 +501,17 @@ def main():
             entry['eligibility_status'] = 'unverified'
         # Keep one evidence object per video; scalar dates, clips and eligibility would
         # incorrectly apply one video's claims to every video in the city's list.
-        try:
-            per_video = json.loads(entry.get('video_provenance') or '{}')
-        except (TypeError, ValueError):
-            raise ValueError(f"Invalid video_provenance for city {entry.get('city')!r}")
-        if not isinstance(per_video, dict):
-            raise ValueError('video_provenance must be an object keyed by video ID')
+        # Parsed once per city and serialised once at the end; doing both per video is
+        # quadratic in the number of videos of a city.
+        if '_provenance' not in entry:
+            entry['_provenance'] = load_provenance(entry)
+        per_video = entry['_provenance']
         previous = per_video.get(vid) or {}
         updated = {**previous, **{k: v for k, v in evidence.items() if v not in ('', None)}}
         if previous.get('location_verification_source') and not evidence.get('location_verification_source'):
             for key in ('verified_city_id', 'eligibility_status', 'location_verification_source'):
                 updated[key] = previous.get(key, '')
         per_video[vid] = updated
-        entry['video_provenance'] = json.dumps(per_video, ensure_ascii=False, sort_keys=True)
         # Native formats: videos/upload_date/channel are FLAT lists ([a,b,...]);
         # time_of_day/start_time/end_time are NESTED ([[0],[1],...]).
         entry.setdefault('_videos', parse_bracketed(entry.get('videos')))
@@ -555,6 +560,8 @@ def main():
     next_num_id = max(existing_num_ids, default=0) + 1
     touched = 0
     for entry in mapping_rows:
+        if '_provenance' in entry:
+            entry['video_provenance'] = json.dumps(entry.pop('_provenance'), ensure_ascii=False, sort_keys=True)
         if not str(entry.get('id', '')).strip():
             entry['id'] = next_num_id
             next_num_id += 1

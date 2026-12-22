@@ -2,8 +2,8 @@
 
 * MetadataFilter - the cheap stage-1 checks on YouTube metadata. Always on in the
   crawler (unless --no-metadata-filter), independent of the visual backends.
-* FrameSampler   - downloads 1-second sections spread across the whole video with
-  yt-dlp and grabs one frame from each with ffmpeg.
+* FrameSampler   - grabs frames spread across the whole video with yt-dlp and ffmpeg.
+* ThumbnailSampler - YouTube's public thumbnail frames, for when the stream is refused.
 * VisualFilter   - base class for the stage-2 backends (YOLO, InternVL3): sample
   frames, score each one, aggregate, and report a FilterResult that distinguishes
   "rejected" from "could not be checked" (error=True).
@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 from collections.abc import Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -166,31 +167,14 @@ def strip_black_bars(gray):
     threshold). At most a quarter of each dimension per side is removed, so a dark frame
     is never cropped down to its few bright pixels."""
     w, h = gray.size
-
-    def bar_row(y):
-        return gray.crop((0, y, w, y + 1)).getextrema()[1] <= BAR_MAX_LUMA
-
-    def bar_col(x):
-        return gray.crop((x, 0, x + 1, h)).getextrema()[1] <= BAR_MAX_LUMA
-
-    top = 0
-    while top < h // 4 and bar_row(top):
-        top += 1
-    bottom = h
-    while bottom > h - h // 4 and bar_row(bottom - 1):
-        bottom -= 1
-    left = 0
-    while left < w // 4 and bar_col(left):
-        left += 1
-    right = w
-    while right > w - w // 4 and bar_col(right - 1):
-        right -= 1
+    # Bounding box of everything brighter than black, limited to a quarter per side.
+    box = gray.point(lambda value: 255 * (value > BAR_MAX_LUMA)).getbbox() or (w, h, 0, 0)
+    left, top = min(box[0], w // 4), min(box[1], h // 4)
+    right, bottom = max(box[2], w - w // 4), max(box[3], h - h // 4)
     if abs(top - (h - bottom)) > max(2, h // 50):  # not symmetric: a dark scene, not bars
         top, bottom = 0, h
     if abs(left - (w - right)) > max(2, w // 50):
         left, right = 0, w
-    if right - left < 1 or bottom - top < 1:
-        return gray
     return gray.crop((left, top, right, bottom))
 
 
@@ -318,19 +302,32 @@ class SamplingError(RuntimeError):
     """Frames could not be obtained (download / ffmpeg failure)."""
 
 
-class AccessDeniedError(SamplingError):
-    """YouTube refused the media request. Without a PO token or login cookies, current
-    player clients only serve the first ~6 MB of a stream (or nothing); see README,
-    "Visual filter access"."""
+class StreamUnavailableError(SamplingError):
+    """The video stream cannot be read in this run at all (refused, bot check, missing tool),
+    as opposed to a problem with one video. `--frame-source auto` switches to thumbnails."""
+
+
+class AccessDeniedError(StreamUnavailableError):
+    """YouTube refused the media request; see README, "Visual filter access"."""
 
     HINT = (
-        "YouTube refused the media request (HTTP 403). Supply login cookies with "
+        "YouTube refused the media request. Supply login cookies with "
         "--ytdlp-cookies, or install a yt-dlp PO-token provider plugin "
         "(e.g. bgutil-ytdlp-pot-provider); see README, 'Visual filter access'."
     )
 
-    def __init__(self, status=403):
-        super().__init__(f"{self.HINT} [HTTP {status}]")
+    def __init__(self, detail=403):
+        super().__init__(f"{self.HINT} [{f'HTTP {detail}' if isinstance(detail, int) else detail}]")
+
+
+# yt-dlp's wording when YouTube stops serving this IP address or session.
+_REFUSED_RE = re.compile(r"not a bot|HTTP Error 4(?:03|29)|rate-limited by YouTube", re.IGNORECASE)
+
+
+def last_line(error) -> str:
+    """Last line of an error message, or the exception type when it has none."""
+    lines = str(error).strip().splitlines()
+    return lines[-1] if lines else type(error).__name__
 
 
 @dataclass
@@ -353,10 +350,10 @@ class FrameSampler:
     equal bins (e.g. 10%, 30%, 50%, 70%, 90% for n=5). The opening seconds are usually
     intros/title cards and are a poor proxy for the whole video.
 
-    yt-dlp (Python API) resolves the stream URL; ffmpeg seeks to each timestamp through
-    a localhost range-chunking proxy (see video_access.py for why ffmpeg cannot read
-    YouTube's URLs directly). Only the index and the fragments around each timestamp
-    are transferred."""
+    yt-dlp (Python API) resolves the stream URL; one ffmpeg process per timestamp seeks
+    into it, all in parallel. HLS playlists are read directly; other formats go through a
+    localhost range-chunking proxy (see video_access.py). Only the index and the segments
+    around each timestamp are transferred."""
 
     source = 'stream'
 
@@ -367,7 +364,7 @@ class FrameSampler:
         max_height: int = 720,
         cookies_file: str | None = None,
         js_runtime: str | None = 'auto',
-        timeout: int = 90,
+        timeout: int = 45,
     ):
         self.temp_dir = Path(temp_dir)
         self.temp_dir.mkdir(parents=True, exist_ok=True)
@@ -383,64 +380,71 @@ class FrameSampler:
         last = max(0.0, duration - 2.0)
         return [round(min(last, (i + 0.5) * duration / self.n_frames), 1) for i in range(self.n_frames)]
 
-    def _ffmpeg_command(self, source_url: str, t: float, frame_path: Path) -> list[str]:
-        return [
-            'ffmpeg',
-            '-nostdin',
-            '-loglevel',
-            'error',
-            '-y',
-            '-ss',
-            str(t),
-            '-i',
-            source_url,
-            '-frames:v',
-            '1',
-            '-q:v',
-            '2',
-            str(frame_path),
-        ]
+    def _ffmpeg_command(self, source_url: str, t: float, frame_path: Path, headers: dict[str, str]) -> list[str]:
+        cmd = ['ffmpeg', '-nostdin', '-loglevel', 'error', '-y']
+        if headers:
+            cmd += ['-headers', ''.join(f'{key}: {value}\r\n' for key, value in headers.items())]
+        return [*cmd, '-ss', str(t), '-i', source_url, '-frames:v', '1', '-q:v', '2', str(frame_path)]
+
+    def _grab(self, video_id: str, source_url: str, t: float, headers: dict[str, str]) -> Frame | str:
+        """One frame at `t`, or the reason it could not be extracted."""
+        frame_path = self.temp_dir / f'{video_id}.{t:.1f}.jpg'
+        try:
+            r = subprocess.run(
+                self._ffmpeg_command(source_url, t, frame_path, headers),
+                capture_output=True,
+                text=True,
+                errors='replace',
+                timeout=self.timeout,
+            )
+        except subprocess.TimeoutExpired:
+            return f"ffmpeg timed out at {t}s"
+        if r.returncode == 0 and frame_path.exists():
+            return Frame(str(frame_path), t)
+        return last_line(r.stderr) if (r.stderr or '').strip() else f"ffmpeg exit {r.returncode}"
+
+    def _grab_all(self, video_id: str, source_url: str, times: list[float], headers=None) -> list[Frame | str]:
+        with ThreadPoolExecutor(min(len(times), 8)) as pool:
+            return list(pool.map(lambda t: self._grab(video_id, source_url, t, headers or {}), times))
 
     def sample(self, video_id: str, url: str, duration: float | None) -> list[Frame]:
         from video_access import ChunkedRangeProxy, StreamRefused, resolve_stream
 
         try:
             stream = resolve_stream(url, self.max_height, self.cookies_file, self.js_runtime)
+        except ImportError as e:
+            raise StreamUnavailableError(f"yt-dlp is not installed ({e})") from e
         except Exception as e:
-            raise SamplingError(f"yt-dlp could not resolve a stream: {str(e).strip().splitlines()[-1]}")
-        frames: list[Frame] = []
-        last_error = ''
+            reason = last_line(e)
+            if _REFUSED_RE.search(reason):
+                raise AccessDeniedError(reason) from e
+            raise SamplingError(f"yt-dlp could not resolve a stream: {reason}") from e
+
+        times = self.timestamps(duration)
+        refused = None
         try:
-            with ChunkedRangeProxy(stream) as proxy:
-                for t in self.timestamps(duration):
-                    frame_path = self.temp_dir / f'{video_id}.{t:.1f}.jpg'
-                    try:
-                        r = subprocess.run(
-                            self._ffmpeg_command(proxy.url, t, frame_path),
-                            capture_output=True,
-                            text=True,
-                            timeout=self.timeout,
-                        )
-                    except subprocess.TimeoutExpired:
-                        last_error = f"ffmpeg timed out at {t}s"
-                        continue
-                    if r.returncode == 0 and frame_path.exists():
-                        frames.append(Frame(str(frame_path), t))
-                    else:
-                        lines = (r.stderr or '').strip().splitlines()
-                        last_error = lines[-1] if lines else f"ffmpeg exit {r.returncode}"
-                refused = proxy.upstream_status
+            if stream.is_hls:
+                results = self._grab_all(video_id, stream.url, times, stream.headers)
+                if any(isinstance(r, str) and '403' in r for r in results):
+                    refused = 403
+            else:
+                with ChunkedRangeProxy(stream) as proxy:
+                    results = self._grab_all(video_id, proxy.url, times)
+                    refused = proxy.upstream_status
         except StreamRefused as e:
-            raise AccessDeniedError(e.status)
-        if not frames:
-            if refused in (401, 403):
-                raise AccessDeniedError(refused)
-            raise SamplingError(f"no frame could be extracted ({last_error})")
-        if refused in (401, 403) and len(frames) < max(1, self.n_frames // 2):
-            # Only the head of the stream was reachable: the frames would not be spread
-            # across the video, so do not pretend they are.
+            raise AccessDeniedError(e.status) from e
+        except FileNotFoundError as e:
+            raise StreamUnavailableError("ffmpeg is not installed or not on PATH") from e
+
+        frames = [r for r in results if isinstance(r, Frame)]
+        if len(frames) >= (len(times) + 1) // 2:
+            return frames
+        # Fewer than half: the frames would not be spread across the video, so do not
+        # pretend they are.
+        if refused in (401, 403):
             raise AccessDeniedError(refused)
-        return frames
+        errors = [r for r in results if isinstance(r, str)]
+        raise SamplingError(f"only {len(frames)} of {len(times)} frames could be extracted ({errors[-1]})")
 
     def cleanup(self, video_id: str) -> None:
         for path in self.temp_dir.glob(f'{video_id}.*'):
@@ -486,24 +490,23 @@ class ThumbnailSampler:
     def sample(self, video_id: str, url: str, duration: float | None) -> list[Frame]:
         import requests
 
-        frames: list[Frame] = []
-        last_error = ''
-        for name in self.names:
+        def fetch(name: str) -> Frame | str:
             try:
                 r = self.session.get(THUMBNAIL_URL.format(video_id=video_id, name=name), timeout=self.timeout)
             except requests.RequestException as e:
-                last_error = str(e)
-                continue
+                return str(e)
             if r.status_code != 200 or not r.content:
-                last_error = f"HTTP {r.status_code} for {name}"
-                continue
+                return f"HTTP {r.status_code} for {name}"
             path = self.temp_dir / f'{video_id}.{name}.jpg'
             path.write_bytes(r.content)
-            frames.append(Frame(str(path), None))
+            return Frame(str(path), None)
+
+        with ThreadPoolExecutor(len(self.names)) as pool:
+            results = list(pool.map(fetch, self.names))
+        frames = [r for r in results if isinstance(r, Frame)]
         if len(frames) < self.min_frames:
-            raise SamplingError(
-                f"only {len(frames)} of {len(self.names)} thumbnail frames available ({last_error or 'none returned'})"
-            )
+            errors = [r for r in results if isinstance(r, str)]
+            raise SamplingError(f"only {len(frames)} of {len(self.names)} thumbnail frames available ({errors[-1]})")
         return frames
 
     def cleanup(self, video_id: str) -> None:
@@ -515,9 +518,9 @@ class ThumbnailSampler:
 
 
 class AutoSampler:
-    """Try the full-stream sampler; once YouTube refuses the media request, use thumbnails
-    for the rest of the run (re-trying a blocked stream per video would cost ~15 s each).
-    `last_source` says which one produced the most recent frames."""
+    """Try the full-stream sampler; once the stream turns out to be unavailable (refused, bot
+    check, ffmpeg or yt-dlp missing), use thumbnails for the rest of the run instead of
+    failing on every video. `last_source` says which one produced the most recent frames."""
 
     def __init__(self, stream: FrameSampler, thumbnails: ThumbnailSampler):
         self.stream = stream
@@ -531,13 +534,12 @@ class AutoSampler:
                 frames = self.stream.sample(video_id, url, duration)
                 self.last_source = self.stream.source
                 return frames
-            except AccessDeniedError:
+            except StreamUnavailableError as e:
                 self.stream_blocked = True
                 self.stream.cleanup(video_id)
                 print(
-                    "    Note: YouTube refused the media stream; using thumbnail frames "
-                    "(3 low-res frames) for the rest of this run. For full-resolution frames "
-                    "spread across the video, supply --ytdlp-cookies or a PO-token plugin."
+                    "    Note: the video stream is unavailable; using thumbnail frames "
+                    f"(3 low-res frames) for the rest of this run. Reason: {e}"
                 )
         frames = self.thumbnails.sample(video_id, url, duration)
         self.last_source = self.thumbnails.source
@@ -605,7 +607,7 @@ class VisualFilter:
                 'visual',
                 f"frame sampling failed: {e}",
                 error=True,
-                details={'access_denied': isinstance(e, AccessDeniedError)},
+                details={'access_denied': isinstance(e, StreamUnavailableError)},
             )
         except Exception as e:  # model/runtime failure: cannot judge -> do not accept
             return FilterResult(False, 'visual', f"{self.backend} error: {e}", error=True)

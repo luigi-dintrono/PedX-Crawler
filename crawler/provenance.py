@@ -53,7 +53,8 @@ DECISION_FIELDS = [
     'frame_scores',
     'frame_brightness',
     'time_of_day',
-] + CONTRACT_FIELDS
+    *CONTRACT_FIELDS,
+]
 
 
 def redact_argv(argv):
@@ -91,7 +92,7 @@ class DecisionLog:
         self.path = path
         os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
         new = not os.path.exists(path) or os.path.getsize(path) == 0
-        self._file = open(path, 'a', newline='', encoding='utf-8')
+        self._file = open(path, 'a', newline='', encoding='utf-8')  # noqa: SIM115 - closed by close()
         self._writer = csv.DictWriter(self._file, fieldnames=DECISION_FIELDS, extrasaction='ignore')
         if new:
             self._writer.writeheader()

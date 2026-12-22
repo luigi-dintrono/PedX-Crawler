@@ -1,23 +1,20 @@
 """Reaching a YouTube video's bytes so ffmpeg can seek into it.
 
-YouTube's current player clients (notably android_vr, the one yt-dlp falls back to
-without a PO token) serve googlevideo URLs that only accept *bounded* range requests:
-`Range: bytes=a-b` returns 206, but the open-ended `Range: bytes=a-` that ffmpeg sends
-(and a request with no Range at all) returns 403. yt-dlp's own HTTP downloader copes by
-fetching ~10 MiB chunks, but `--download-sections` hands the URL to ffmpeg, which fails
-with "Server returned 403 Forbidden".
+`resolve_stream` picks a format with the yt_dlp Python API and returns its URL + headers.
+HLS formats come first: YouTube serves their short segments to clients without a PO token
+or login, and ffmpeg fetches only the segments around a timestamp.
 
-`ChunkedRangeProxy` closes that gap: a tiny localhost HTTP server that ffmpeg reads
-from. It answers any (open-ended) range request by streaming the bytes from upstream
-in bounded chunks. ffmpeg seeks to a timestamp, reads what it needs and disconnects, so
-only the index plus the fragments around the timestamp are transferred.
-
-`resolve_stream` uses the yt_dlp Python API to pick a format and return its URL + headers.
+The direct `https` formats are the fallback. Without a PO token YouTube only answers
+*bounded* range requests for them (`Range: bytes=a-b` -> 206); the open-ended
+`Range: bytes=a-` that ffmpeg sends returns 403 or stalls. `ChunkedRangeProxy` closes that
+gap: a tiny localhost HTTP server that ffmpeg reads from and that streams the bytes from
+upstream in bounded chunks.
 """
 
 import re
 import threading
 from dataclasses import dataclass, field
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
@@ -27,9 +24,13 @@ import requests
 CHUNK_BYTES = 4 * 1024 * 1024
 _RANGE_RE = re.compile(r'bytes=(\d*)-(\d*)')
 
-# Prefer H.264 (decodes everywhere), then any video-only stream <= max_height, then a
-# combined stream. Video-only is enough: only frames are needed, never audio.
-FORMAT_SELECTOR = 'bv*[height<={h}][vcodec^=avc1]/bv*[height<={h}]/b[height<={h}]/bv*/b'
+# Prefer HLS and H.264 (decodes everywhere), then other video-only streams <= max_height, then
+# a combined stream. Video-only is enough: only frames are needed, never audio.
+FORMAT_SELECTOR = (
+    'bv*[height<={h}][protocol^=m3u8][vcodec^=avc1]/bv*[height<={h}][protocol^=m3u8]/'
+    'bv*[height<={h}][protocol^=http][vcodec^=avc1]/bv*[height<={h}][protocol^=http]/'
+    'b[height<={h}]/bv*/b'
+)
 
 
 class StreamRefused(RuntimeError):
@@ -47,12 +48,12 @@ class Stream:
     filesize: int | None = None
     format_id: str = ''
     height: int | None = None
+    is_hls: bool = False
 
 
-def resolve_stream(
-    video_url: str, max_height: int = 720, cookies_file: str | None = None, js_runtime: str | None = None
-) -> Stream:
-    """Pick a format with yt-dlp and return its direct URL (no download)."""
+@lru_cache(maxsize=4)
+def _downloader(max_height: int, cookies_file: str | None, js_runtime: str | None):
+    """One YoutubeDL per configuration: it keeps the parsed player code between videos."""
     import yt_dlp
 
     opts = {
@@ -68,8 +69,14 @@ def resolve_stream(
         opts['cookiefile'] = cookies_file
     if js_runtime:
         opts['js_runtimes'] = {js_runtime: {}}
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(video_url, download=False)
+    return yt_dlp.YoutubeDL(opts)
+
+
+def resolve_stream(
+    video_url: str, max_height: int = 720, cookies_file: str | None = None, js_runtime: str | None = None
+) -> Stream:
+    """Pick a format with yt-dlp and return its direct URL (no download)."""
+    info = _downloader(max_height, cookies_file, js_runtime).extract_info(video_url, download=False)
     chosen = (info.get('requested_formats') or [info])[0]  # the video part of a merge
     if not chosen.get('url'):
         raise RuntimeError('yt-dlp returned no direct URL for the selected format')
@@ -79,6 +86,7 @@ def resolve_stream(
         filesize=chosen.get('filesize') or chosen.get('filesize_approx'),
         format_id=str(chosen.get('format_id', '')),
         height=chosen.get('height'),
+        is_hls=str(chosen.get('protocol', '')).startswith('m3u8'),
     )
 
 
@@ -158,7 +166,11 @@ class ChunkedRangeProxy:
 
     def __enter__(self) -> 'ChunkedRangeProxy':
         session = requests.Session()
-        total = self._probe_total(session)
+        try:
+            total = self._probe_total(session)
+        except Exception:
+            session.close()
+            raise
         self._server = ThreadingHTTPServer(('127.0.0.1', 0), _Handler)
         self._server.daemon_threads = True
         self._server.total = total
