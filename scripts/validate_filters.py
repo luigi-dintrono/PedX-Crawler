@@ -215,17 +215,18 @@ def cmd_score(args):
     for n, vid in enumerate(order, 1):
         rec = scores.setdefault(vid, {})
         frames = items[vid]['frames']
-        if 'street_fraction' not in rec:
+        if rec.get('yolo_model') != args.yolo_model:  # not scored yet, or by another checkpoint
             s, d = yolo.score_frames(frames)
             rec.update(
                 street_fraction=sum(s) / len(s),
                 pedestrian=any(x['pedestrian'] for x in d),
                 person_frames=sum(1 for x in d if x['counts'].get('person')),
                 luma=[round(fc.frame_luma(p), 1) for p in frames],
+                yolo_model=args.yolo_model,
             )
-        if ivl and 'internvl' not in rec:
+        if ivl and rec.get('internvl_model') != args.internvl3_model:
             s, _ = ivl.score_frames(frames)
-            rec['internvl'] = sum(s) / len(s)
+            rec.update(internvl=sum(s) / len(s), internvl_model=args.internvl3_model)
         if n % 25 == 0:
             write_json(out_path, scores)
             print(f'  {n}/{len(order)}', flush=True)
@@ -298,6 +299,11 @@ def cmd_report(args):
     items = read_json(_path(args.out_dir, 'set.json'))
     scores = read_json(_path(args.out_dir, 'scores.json'))
     rep = build_report(items, scores, args.internvl3_threshold, args.yolo_threshold)
+    for backend in ('yolo_model', 'internvl_model'):
+        models = sorted({s.get(backend, 'not recorded') for s in scores.values()})
+        if len(models) > 1:
+            sys.exit(f"Error: scores.json mixes {backend} values ({', '.join(models)}); run `score` to the end first")
+        print(f'{backend}: {models[0]}')
     print(f"{rep['n_positives']} curated positives, {rep['n_negatives']} query-defined negatives\n")
     print(f'{"configuration":30}{"sensitivity (curated kept)":36}{"specificity (negatives rejected)":36}')
     for name, t in rep['configs'].items():

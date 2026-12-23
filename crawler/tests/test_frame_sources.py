@@ -30,12 +30,14 @@ class _Session:
 
 
 def test_thumbnail_sampler_fetches_three_public_frames(tmp_path):
-    session = _Session()
+    names = ('mq1', 'mq2', 'mq3')
+    session = _Session({n: (200, n.encode()) for n in names})
     s = fc.ThumbnailSampler(temp_dir=str(tmp_path), session=session)
     frames = s.sample('abcDEF_-123', 'https://youtu.be/x', 900)
-    assert session.urls == [f'https://i.ytimg.com/vi/abcDEF_-123/{n}.jpg' for n in ('mq1', 'mq2', 'mq3')]
+    # Requests run in parallel and arrive in any order; the frames must not.
+    assert sorted(session.urls) == [f'https://i.ytimg.com/vi/abcDEF_-123/{n}.jpg' for n in names]
+    assert [Path(f.path).read_bytes() for f in frames] == [b'mq1', b'mq2', b'mq3']
     assert [f.timestamp for f in frames] == [None, None, None]  # positions are unknown, not invented
-    assert all(Path(f.path).read_bytes() == b'jpg' for f in frames)
     s.cleanup('abcDEF_-123')
     assert list(tmp_path.iterdir()) == []
 

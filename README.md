@@ -294,8 +294,8 @@ hand-label sample to check eligibility and filming city across languages,
 day/night conditions, camera types and frame sources. The label scaffold includes
 separate verification, recording-date and usable-interval fields. Keep cities and
 channels held out when selecting thresholds; evaluate the exact model checkpoint
-and frame source deployed. The existing thumbnail/1B weak-label estimates do not
-validate full-stream frames or the default 8B model.
+and frame source deployed. The existing thumbnail weak-label estimates do not
+validate full-stream frames.
 
 ### Geocoding accuracy
 
@@ -345,5 +345,11 @@ Requires Python 3.12 or newer.
 
 ## License
 
-The repository previously stated "MIT License - see LICENSE" but contains no LICENSE file.
-Add one (and confirm the copyright holder) before publishing.
+The code in this repository is released under the [MIT License](LICENSE). Optional components have their own terms:
+
+| Component | Installed by | License |
+|---|---|---|
+| Ultralytics and its `yolo26n.pt` weights | `yolo` extra | [AGPL-3.0](https://github.com/ultralytics/ultralytics/blob/main/LICENSE) or a commercial license |
+| InternVL3 weights | downloaded on first use of `--filter internvl3` | [Qwen license](https://huggingface.co/OpenGVLab/InternVL3-8B-hf), as declared on the model card |
+
+If you distribute the crawler together with Ultralytics, or offer the YOLO filter as a network service, the AGPL-3.0 terms apply to that combination. The core crawler and the `internvl3` extra do not install Ultralytics.
