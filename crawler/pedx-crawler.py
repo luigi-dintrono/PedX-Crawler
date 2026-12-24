@@ -1157,7 +1157,7 @@ def main():
         api_key = args.api_key
     elif args.api_key_file:
         try:
-            with open(args.api_key_file) as f:
+            with open(args.api_key_file, encoding='utf-8-sig') as f:  # tolerates a BOM
                 api_key = f.read().strip()
         except FileNotFoundError:
             print(f"Error: API key file not found at {args.api_key_file}")
