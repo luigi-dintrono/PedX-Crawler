@@ -183,6 +183,17 @@ def test_append_to_incompatible_file_still_excludes_its_videos(pedx, tmp_path, m
     assert read_rows(tmp_path / 'out_2.csv') == []
 
 
+def test_api_key_file_with_byte_order_mark(pedx, tmp_path, monkeypatch):
+    key_file = tmp_path / 'key.txt'
+    key_file.write_text('secret-key\n', encoding='utf-8-sig')
+    keys = []
+    monkeypatch.setattr(pedx, 'build_youtube', lambda api_key: keys.append(api_key) or FakeYouTube({}, {}))
+    argv = ['prog', '--api-key-file', str(key_file), '--cities-file', str(_cities(tmp_path))]
+    monkeypatch.setattr(pedx.sys, 'argv', [*argv, '--output', str(tmp_path / 'o.csv')])
+    pedx.main()
+    assert keys == ['secret-key']
+
+
 def test_rejected_key_aborts_after_the_first_city(pedx, tmp_path, monkeypatch, capsys):
     class Denied(FakeYouTube):
         def search(self):
