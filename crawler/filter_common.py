@@ -442,6 +442,8 @@ class FrameSampler:
                     results = self._grab_all(video_id, proxy.url, times)
                     refused = proxy.upstream_status
         except StreamRefused as e:
+            if e.status not in (401, 403, 429):  # a problem with one video, not a refused session
+                raise SamplingError(str(e)) from e
             raise AccessDeniedError(e.status) from e
         except FileNotFoundError as e:
             raise StreamUnavailableError("ffmpeg is not installed or not on PATH") from e
