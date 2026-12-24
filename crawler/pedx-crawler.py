@@ -1057,8 +1057,13 @@ def validate_args(parser: argparse.ArgumentParser, args, profile) -> None:
             parser.error(f"--{flag.replace('_', '-')} must be between 0 and 1 (got {value})")
     if args.until and convert_date_to_iso(args.since) >= convert_date_to_iso(args.until):
         parser.error(f"--since ({args.since}) must be before --until ({args.until})")
-    if args.min_duration and args.max_duration and args.min_duration > args.max_duration:
-        parser.error(f"--min-duration ({args.min_duration}) exceeds --max-duration ({args.max_duration})")
+    min_duration = profile.min_duration if args.min_duration is None else args.min_duration
+    max_duration = profile.max_duration if args.max_duration is None else args.max_duration  # 0 = no limit
+    if not args.no_metadata_filter and max_duration and min_duration > max_duration:
+        parser.error(
+            f"--min-duration ({min_duration}) exceeds --max-duration ({max_duration}); "
+            f"defaults come from the {profile.name} profile"
+        )
     if args.languages.strip() not in ('auto', 'none'):
         codes = [c.strip() for c in args.languages.split(',') if c.strip()]
         unknown = [c for c in codes if not profile.templates(c)]

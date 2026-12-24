@@ -152,6 +152,8 @@ def test_filter_init_failure_aborts(pedx, tmp_path, monkeypatch):
         ['--threshold', '7'],
         ['--since', '2025-01-01', '--until', '2024-01-01'],
         ['--min-duration', '600', '--max-duration', '60'],
+        ['--max-duration', '200'],  # dashcam's minimum is 240 s
+        ['--min-duration', '14400'],  # dashcam's maximum is 10800 s
         ['--languages', 'ja,klingon'],
     ],
 )
@@ -160,6 +162,20 @@ def test_useless_argument_values_are_rejected_before_spending_quota(pedx, tmp_pa
     with pytest.raises(SystemExit) as exc:
         _run_main(pedx, monkeypatch, fake, ['prog', '--api-key', 'x', '--cities-file', str(_cities(tmp_path)), *args])
     assert exc.value.code == 2 and fake.counter['search'] == 0
+
+
+@pytest.mark.parametrize(
+    'args',
+    [
+        ['--max-duration', '0'],  # no limit
+        ['--max-duration', '240'],  # equal to dashcam's minimum
+        ['--no-metadata-filter', '--max-duration', '200'],  # no window is applied
+    ],
+)
+def test_usable_duration_windows_are_accepted(pedx, tmp_path, monkeypatch, capsys, args):
+    argv = ['prog', '--dry-run', '--cities-file', str(_cities(tmp_path)), *args]
+    _run_main(pedx, monkeypatch, FakeYouTube({}, {}), argv)
+    assert 'DRY RUN' in capsys.readouterr().out
 
 
 @pytest.mark.parametrize('languages', ['en,', '', ' none '])
