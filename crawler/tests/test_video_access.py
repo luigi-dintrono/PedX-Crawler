@@ -144,6 +144,24 @@ def test_sample_access_denied_when_probe_refused(tmp_path, upstream, monkeypatch
         s.sample('abc', 'u', 600)
 
 
+@pytest.mark.parametrize(
+    'status,whole_run',
+    [(401, True), (403, True), (429, True), (404, False), (410, False), (500, False), (503, False)],
+)
+def test_only_a_refused_probe_blocks_the_whole_run(tmp_path, upstream, monkeypatch, status, whole_run):
+    stream, _ = upstream()
+
+    def refuse(self, session):
+        raise va.StreamRefused(status)
+
+    monkeypatch.setattr(va, 'resolve_stream', lambda *a, **k: stream)
+    monkeypatch.setattr(va.ChunkedRangeProxy, '_probe_total', refuse)
+    s = fc.FrameSampler(temp_dir=str(tmp_path), n_frames=2, js_runtime=None)
+    with pytest.raises(fc.SamplingError, match=f'HTTP {status}') as exc:
+        s.sample('abc', 'u', 600)
+    assert isinstance(exc.value, fc.StreamUnavailableError) == whole_run
+
+
 def _raising(error):
     def resolve(*args, **kwargs):
         raise error
