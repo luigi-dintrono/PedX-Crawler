@@ -63,12 +63,14 @@ pedestrian shows up in a few sampled frames of only 46% of long driving videos (
 no pedestrian was sampled. (The earlier "two or more people" rule is gone: it accepted indoor
 vlogs.)
 
-### InternVL3 (`--filter internvl3`)
+### Vision-language model (`--filter vlm`)
 
-Uses Transformers' native InternVL support (`OpenGVLab/InternVL3-*-hf` checkpoints; no
-`trust_remote_code`). Each frame is shown to the model with a yes/no question (is this real
-camera footage, not a game or animation, of a public street or road, filmed from a vehicle
-or at street level, with road users visible?). The frame score is
+Uses checkpoints that Transformers supports natively (no `trust_remote_code`). The default is
+[Molmo3-8B](https://huggingface.co/allenai/Molmo3-8B); `--vlm-model` selects another one. `--filter
+internvl3` is the same backend with the earlier default, InternVL3-8B, so older commands keep their
+meaning. Each frame is shown to the model with a yes/no question (is this real camera footage, not
+a game or animation, of a public street or road, filmed from a vehicle or at street level, with
+road users visible?). The frame score is
 
 ```
 P(yes) / (P(yes) + P(no))
@@ -76,13 +78,25 @@ P(yes) / (P(yes) + P(no))
 
 read from the next-token distribution, a graded value in [0, 1], so `--threshold` is
 meaningful. The video score is the mean over frames. On real weights the yes and no tokens
-carry about 99% of the probability mass, which confirms the token IDs. The prompt is in
-[video_quality_filter_internvl3.py](video_quality_filter_internvl3.py) and is part of what
+carry at least 99% of the probability mass for the 8B and 9B models, which confirms the token IDs.
+The prompt is in [video_quality_filter_vlm.py](video_quality_filter_vlm.py) and is part of what
 `evaluate_filter.py` should validate.
 
-Both `InternVL3-1B-hf` and the default `InternVL3-8B-hf` were run on CUDA in bfloat16 (see
-Validation). On an RTX 4090 the 8B model needs 15 GB of GPU memory, 0.5 s per video on thumbnails
-and 1.6 s on five 720p frames. The 1B model needs about 2 GB, 0.3 s and 1 s.
+**The default threshold depends on the model:** 0.2 for Molmo3-8B, 0.5 for every other checkpoint.
+Molmo3's scores run lower. At 0.5 it kept 83% of the curated videos in the confirmatory set, at
+0.2 it kept 94%. A new model needs its own check (see Validation). The lookup uses the Hugging Face
+name, so pass `--threshold 0.2` with a local copy of Molmo3-8B.
+
+Cost on an RTX 4090 in bfloat16, three frames per video:
+
+| Checkpoint | Download | Peak GPU memory (320x180 / 1280x720) | Time per video (320x180 / 1280x720) |
+|---|---|---|---|
+| Molmo3-8B (default) | 34.8 GB | 16.4 / 16.8 GiB | 0.28 / 0.66 s |
+| InternVL3-8B | 15.9 GB | 15.2 / 16.6 GiB | 0.43 / 1.68 s |
+| InternVL3.5-8B | 17.1 GB | 16.4 / 18.1 GiB | 0.50 / 2.03 s |
+
+With less disk space or GPU memory use `--filter internvl3`, or InternVL3-1B
+(`--vlm-model OpenGVLab/InternVL3-1B-hf`, about 2 GB of GPU memory).
 
 ### Time of day
 
@@ -101,7 +115,7 @@ label comes from title words (`night`, `sunset`, `noche`, `夜`, ...) or stays `
 
 ## Validation
 
-**What was measured** (22 December 2026, thumbnail frames, torch 2.16, Transformers 5.27, Ultralytics 8.4.253, `yolo26n.pt`, `InternVL3-1B-hf`):
+**What was measured** (22 to 27 December 2026, thumbnail frames, Ultralytics 8.4.253, `yolo26n.pt`). First set:
 
 * **Positives:** 195 random videos from PedX-Insight's curated `mapping.csv` (videos its
   author kept for analysis). Not hand-checked: some may be unusable in ways the filters should
@@ -132,33 +146,63 @@ Negatives rejected by the default configuration, by group: cooking, podcast, gam
 GTA and train cab 100% (40/40 each); drone 98% (39/40); timelapse 85% (33/39); **car interior and
 showroom walkarounds only 15%** (6/40). A vehicle detector scores car reviews as street scenes.
 
-**Results, InternVL3** (same videos, metadata filter + mean P(yes) over the 3 frames, bfloat16 on
-CUDA). ROC-AUC of the InternVL3 score alone is 0.971 (8B) and 0.960 (1B):
+**Results, vision-language models, first set** (same videos, metadata filter + mean P(yes) over the
+3 frames, bfloat16 on CUDA). ROC-AUC is that of the model score alone:
 
-| Checkpoint | Threshold | Sensitivity | Specificity |
-|---|---|---|---|
-| **8B (default)** | **0.5 (default)** | **95.4% [91.5-97.6] (186/195)** | **96.2% [93.9-97.7] (384/399)** |
-| 8B | 0.4 | 95.9% [92.1-97.9] (187/195) | 95.2% [92.7-96.9] (380/399) |
-| 8B | 0.6 | 93.8% [89.6-96.4] (183/195) | 97.2% [95.1-98.5] (388/399) |
-| 1B | 0.5 | 92.3% [87.7-95.3] (180/195) | 98.5% [96.8-99.3] (393/399) |
-| 1B | 0.4 | 94.4% [90.2-96.8] (184/195) | 98.5% [96.8-99.3] (393/399) |
-| 1B | 0.6 | 87.2% [81.8-91.2] (170/195) | 98.5% [96.8-99.3] (393/399) |
+| Checkpoint | ROC-AUC | Threshold | Sensitivity | Specificity |
+|---|---|---|---|---|
+| Molmo3-8B | 0.975 | 0.2 (chosen on this set) | 95.4% (186/195) | 97.7% (390/399) |
+| Molmo3-8B | 0.975 | 0.5 | 84.6% (165/195) | 98.5% (393/399) |
+| InternVL3-8B | 0.971 | 0.5 | 95.4% (186/195) | 96.2% (384/399) |
+| InternVL3.5-8B | 0.969 | 0.5 | 94.9% (185/195) | 97.0% (387/399) |
+| Qwen3.5-9B | 0.971 | 0.5 | 83.6% (163/195) | 98.2% (392/399) |
+| InternVL3-1B | 0.960 | 0.5 | 92.3% (180/195) | 98.5% (393/399) |
+| Qwen3.5-0.8B | 0.947 | 0.5 | 92.8% (181/195) | 96.2% (384/399) |
 
-At 0.5 the 8B model kept 6 curated videos that the 1B model rejected, and 9 more negatives (exact
-McNemar p = 0.031 and p = 0.004). Both models passed the same 6 timelapse results, whose titles
-describe real driving videos. The other 9 that the 8B model passed are 6 car walkarounds, 2 drone
-results and 1 train result. **The 1B model at threshold 0.4 is within 1 point of the 8B model on
-sensitivity, rejects more negatives and needs a seventh of the GPU memory.** Threshold 0.4 was
-compared on these same videos, so confirm it on hand-labelled data. Both checkpoints outperform
-YOLO here. YOLO is the CPU option.
+Six of the negatives that Molmo3-8B and InternVL3-8B keep are real driving videos (label errors in
+the timelapse group). This set cannot separate the best models, and Molmo3's threshold was chosen
+on it.
 
-Reproduce with `scripts/validate_filters.py` (`collect`, `score --internvl3-model
-OpenGVLab/InternVL3-1B-hf`, `report`).
+**Confirmatory set.** 572 other curated videos (seed 2027) and 570 results of twelve new hard queries
+([validation_queries_confirm.json](../scripts/validation_queries_confirm.json)), without any video of
+the first set. The thresholds and this rule were fixed before the videos were collected: Molmo3-8B
+becomes the default if the 95% bootstrap interval of its sensitivity difference to InternVL3-8B
+stays above -2 points and its specificity is higher (exact McNemar p < 0.05). Both conditions held:
+
+| Metadata filter + | Threshold | ROC-AUC | Sensitivity | Specificity |
+|---|---|---|---|---|
+| **Molmo3-8B (default)** | **0.2** | **0.990** | **93.9% [91.6-95.6] (537/572)** | **90.9% [88.2-93.0] (518/570)** |
+| InternVL3-8B | 0.5 | 0.983 | 92.7% [90.2-94.5] (530/572) | 88.2% [85.3-90.6] (503/570) |
+| InternVL3.5-8B | 0.5 | 0.975 | 92.5% [90.0-94.4] (529/572) | 84.7% [81.6-87.5] (483/570) |
+| YOLO | 0.5 | - | 85.7% [82.6-88.3] (490/572) | 75.1% [71.4-78.5] (428/570) |
+
+* **Molmo3-8B minus InternVL3-8B:** sensitivity +1.2 points [0.0, 2.4], specificity +2.6 points
+  [0.5, 4.6], ROC-AUC +0.007 [0.003, 0.011]. InternVL3-8B alone kept 26 negatives, Molmo3-8B alone 11
+  (p = 0.020).
+* **Robustness:** an AI assistant viewed the thumbnails of these 37 negatives without knowing which
+  model kept them. None is clear road footage. Three are borderline (a motorcycle ride on a dirt
+  track, two harbour walks), all kept by InternVL3-8B. Without them the count is 23 to 11 (p = 0.058).
+* **Resolution:** on a random subset of 293 curated and 296 negative videos, 1280x720 versions of the
+  same frames did not improve Molmo3-8B (ROC-AUC 0.992 against 0.993). Its specificity at 0.2 was 88.5%
+  against 92.2%, equal to InternVL3-8B at 720p, and its sensitivity was 96.2% at both resolutions. The
+  crawler therefore keeps the 320x180 thumbnails. With `--frame-source stream` a threshold of 0.3 may
+  fit better (94.9% and 92.9% on this subset); it was not confirmed on other videos.
+
+[vlm_scores.csv](../data/validation/vlm_scores.csv) holds the label, group and scores of every video.
+Checkpoint revisions: Molmo3-8B `41612eb8`, InternVL3-8B `259a3b64`, InternVL3.5-8B `741a7d03`,
+Qwen3.5-9B `c2022362`, Qwen3.5-0.8B `2fc06364`. The two Qwen models ran on
+Transformers 5.15.0 and torch 2.13; every other result comes from Transformers 5.27. InternVL3-8B
+was scored on the first set with torch 2.16 and again with torch 2.13: 2 of 594 decisions changed.
+
+Reproduce with `scripts/validate_filters.py` (`collect`, `score --vlm-model allenai/Molmo3-8B`,
+`report`). For the confirmatory set pass `--seed 2027 --n-pos 600 --per-query 50 --queries
+scripts/validation_queries_confirm.json --exclude FIRST_SET/set.json` to `collect`. YouTube's search
+results change over time, so a new collection will differ.
 
 **Caveats.** Weak labels (above); three low-resolution frames per video, so these numbers
-do not transfer to full-stream frames; the curated set is one research group's selection and
-mostly English-titled urban driving; thresholds other than brightness were left at their
-defaults rather than tuned; no precision estimate for a real crawl (that depends on what the
+may not transfer to frames read from the stream; the curated set is one research group's selection and
+mostly English-titled urban driving; only the brightness thresholds and Molmo3's 0.2
+were tuned, all others are defaults; no precision estimate for a real crawl (that depends on what the
 search returns). The brightness check also showed that PedX-Insight's own curated
 `time_of_day` flags are unreliable as ground truth (e.g. "South Mumbai - Morning Ride" and
 "Driving Bel Air" are flagged night; only 2 of 10 night-flagged videos had a night title).
@@ -174,16 +218,16 @@ search returns). The brightness check also showed that PedX-Insight's own curate
 ## Installing
 
 ```bash
-pip install -e ".[yolo]"        # or ".[internvl3]"; stream frames also need ffmpeg on PATH
+pip install -e ".[yolo]"        # or ".[vlm]"; stream frames also need ffmpeg on PATH
 ```
 
 Windows: `winget install ffmpeg`; macOS: `brew install ffmpeg`; Debian/Ubuntu:
 `apt install ffmpeg`. Thumbnail frames need neither ffmpeg nor yt-dlp. For a GPU, use
-`uv sync --extra internvl3`, which installs CUDA builds of `torch`.
+`uv sync --extra vlm`, which installs CUDA builds of `torch`.
 
 Troubleshooting:
 
-* InternVL3 hangs while loading: `from_pretrained` contacts the Hugging Face hub even when
+* The vision-language model hangs while loading: `from_pretrained` contacts the Hugging Face hub even when
   the weights are cached. Once the model is downloaded, set `HF_HUB_OFFLINE=1`.
 * A shared GPU: inference can stall for minutes while another job saturates it. The crawler
   has no GPU timeout; run on `--device cpu` (about 11 s per video for the 1B model on 3
@@ -195,5 +239,5 @@ Troubleshooting:
 
 ```bash
 python crawler/video_quality_filter_yolo.py VIDEO_ID --duration 1500
-python crawler/video_quality_filter_internvl3.py VIDEO_ID --duration 1500 --model OpenGVLab/InternVL3-1B-hf
+python crawler/video_quality_filter_vlm.py VIDEO_ID --duration 1500 --model OpenGVLab/InternVL3-1B-hf
 ```

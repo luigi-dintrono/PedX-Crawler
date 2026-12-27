@@ -1,5 +1,5 @@
 """Tests for the filter stack: metadata stage, keyword matching, time of day, frame
-sampling schedule, the VisualFilter error handling, YOLO scoring and the InternVL3
+sampling schedule, the VisualFilter error handling, YOLO scoring and the VLM
 score/device helpers. No model weights, network or ffmpeg needed."""
 
 from datetime import UTC, datetime
@@ -307,13 +307,13 @@ def test_yolo_model_load_failure_raises(yolo_filter, tmp_path, monkeypatch):
         yolo_filter.VideoQualityFilter(temp_dir=str(tmp_path))
 
 
-# --- InternVL3 backend ---------------------------------------------------------------
+# --- vision-language-model backend ---------------------------------------------------------------
 
 
 @pytest.mark.parametrize("device", ['cpu', 'auto'])
-def test_internvl3_dtype_matches_resolved_device(internvl3_filter, tmp_path, device):
+def test_vlm_dtype_matches_resolved_device(vlm_filter, tmp_path, device):
     """On CPU (incl. auto->cpu with no GPU) weights and inputs must both be float32."""
-    f = internvl3_filter.VideoQualityFilterInternVL3(device=device, temp_dir=str(tmp_path))
+    f = vlm_filter.VideoQualityFilterVLM(device=device, temp_dir=str(tmp_path))
     assert f.device == 'cpu'
     assert f.model_dtype == 'float32'  # stubbed torch.float32 sentinel
     assert f.yes_ids and f.no_ids and not set(f.yes_ids) & set(f.no_ids)
@@ -327,11 +327,49 @@ def test_internvl3_dtype_matches_resolved_device(internvl3_filter, tmp_path, dev
         (0.0, 0.0, 0.0),
     ],
 )
-def test_internvl3_yes_score(internvl3_filter, p_yes, p_no, expected):
-    assert internvl3_filter.yes_score(p_yes, p_no) == pytest.approx(expected)
+def test_vlm_yes_score(vlm_filter, p_yes, p_no, expected):
+    assert vlm_filter.yes_score(p_yes, p_no) == pytest.approx(expected)
 
 
-def test_internvl3_model_load_failure_raises(internvl3_filter, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "template,expected",
+    [
+        ("{% if enable_thinking %}<think>{% endif %}", {'enable_thinking': False}),
+        ("{{ messages }}", {}),
+        (None, {}),
+    ],
+)
+def test_vlm_disables_thinking_only_if_the_template_has_the_option(
+    vlm_filter, tmp_path, monkeypatch, template, expected
+):
+    import sys
+    import types
+
+    from PIL import Image
+
+    class _Called(Exception):
+        pass
+
+    def _apply_chat_template(messages, **kwargs):
+        raise _Called(kwargs)
+
+    processor = types.SimpleNamespace(
+        tokenizer=types.SimpleNamespace(encode=lambda text, add_special_tokens: [len(text.strip())]),
+        chat_template=template,
+        apply_chat_template=_apply_chat_template,
+    )
+    monkeypatch.setattr(sys.modules['transformers'].AutoProcessor, 'from_pretrained', lambda *a, **k: processor)
+    frame = tmp_path / 'frame.png'
+    Image.new('RGB', (4, 4)).save(frame)
+    f = vlm_filter.VideoQualityFilterVLM(device='cpu', temp_dir=str(tmp_path))
+    with pytest.raises(_Called) as called:
+        f.score_frames([str(frame)])
+    kwargs = called.value.args[0]
+    assert kwargs['processor_kwargs'] == {'device': 'cpu'}
+    assert {k: v for k, v in kwargs.items() if k == 'enable_thinking'} == expected
+
+
+def test_vlm_model_load_failure_raises(vlm_filter, tmp_path, monkeypatch):
     import sys
 
     def _raise(*a, **k):
@@ -339,4 +377,4 @@ def test_internvl3_model_load_failure_raises(internvl3_filter, tmp_path, monkeyp
 
     monkeypatch.setattr(sys.modules['transformers'].AutoModelForImageTextToText, 'from_pretrained', _raise)
     with pytest.raises(RuntimeError):
-        internvl3_filter.VideoQualityFilterInternVL3(device='cpu', temp_dir=str(tmp_path))
+        vlm_filter.VideoQualityFilterVLM(device='cpu', temp_dir=str(tmp_path))

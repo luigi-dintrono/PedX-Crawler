@@ -11,15 +11,15 @@ Steps (each resumable; all state lives in --out-dir):
 
   collect   pick positives, run the negative searches (100 API units per query), fetch
             thumbnail frames and video metadata            -> set.json
-  score     YOLO street-scene fraction + frame brightness (and optionally InternVL3 yes
+  score     YOLO street-scene fraction + frame brightness (and optionally the VLM's yes
             probabilities) for every video                 -> scores.json
-  report    sensitivity / specificity (Wilson 95% intervals) for metadata, YOLO, InternVL3
+  report    sensitivity / specificity (Wilson 95% intervals) for metadata, YOLO, VLM
             and their combinations, per negative group     -> printed + report.json
   brightness  calibrate the day/night luma thresholds from title cues (300 API units)
 
 Example:
   python scripts/validate_filters.py collect --mapping ../PedX-Insight/mapping.csv --out-dir val
-  python scripts/validate_filters.py score --out-dir val [--internvl3-model OpenGVLab/InternVL3-1B-hf]
+  python scripts/validate_filters.py score --out-dir val [--vlm-model allenai/Molmo3-8B]
   python scripts/validate_filters.py report --out-dir val
 """
 
@@ -129,18 +129,20 @@ def cmd_collect(args):
     os.makedirs(args.out_dir, exist_ok=True)
     with open(args.mapping, encoding='utf-8-sig', newline='') as f:
         rows = list(csv.DictReader(f))
-    ids = [v.strip() for r in rows for v in r['videos'].strip('[]').split(',') if v.strip()]
+    seen = {v for path in args.exclude for v in read_json(path)}
+    ids = [v.strip() for r in rows for v in r['videos'].strip('[]').split(',') if v.strip() and v.strip() not in seen]
     random.Random(args.seed).shuffle(ids)
     items = {v: {'label': 1, 'group': 'curated'} for v in ids[: args.n_pos]}
 
     cache = _path(args.out_dir, 'negatives_search.json')
+    queries = read_json(args.queries) if args.queries else NEGATIVE_QUERIES
     if os.path.exists(cache):
         negatives = read_json(cache)
         print(f'{len(negatives)} negatives loaded from cache (no API calls)')
     else:
         yt = _youtube()
         negatives = {}
-        for group, q in NEGATIVE_QUERIES.items():
+        for group, q in queries.items():
             resp = (
                 yt.search()
                 .list(
@@ -155,7 +157,7 @@ def cmd_collect(args):
             )
             for it in resp.get('items', []):
                 vid = it['id']['videoId']
-                if vid not in items and vid not in negatives:
+                if vid not in items and vid not in negatives and vid not in seen:
                     negatives[vid] = {'label': 0, 'group': group, 'query': q}
         write_json(cache, negatives)
     items.update(negatives)
@@ -192,12 +194,12 @@ def cmd_score(args):
     yolo = VideoQualityFilter(
         yolo_model_path=args.yolo_model, frame_source='thumbnails', temp_dir=_path(args.out_dir, 'tmp')
     )
-    ivl = None
-    if args.internvl3_model:
-        from video_quality_filter_internvl3 import VideoQualityFilterInternVL3
+    vlm = None
+    if args.vlm_model:
+        from video_quality_filter_vlm import VideoQualityFilterVLM
 
-        ivl = VideoQualityFilterInternVL3(
-            model_name=args.internvl3_model,
+        vlm = VideoQualityFilterVLM(
+            model_name=args.vlm_model,
             device=args.device,
             frame_source='thumbnails',
             temp_dir=_path(args.out_dir, 'tmp'),
@@ -224,9 +226,9 @@ def cmd_score(args):
                 luma=[round(fc.frame_luma(p), 1) for p in frames],
                 yolo_model=args.yolo_model,
             )
-        if ivl and rec.get('internvl_model') != args.internvl3_model:
-            s, _ = ivl.score_frames(frames)
-            rec.update(internvl=sum(s) / len(s), internvl_model=args.internvl3_model)
+        if vlm and rec.get('vlm_model') != args.vlm_model:
+            s, _ = vlm.score_frames(frames)
+            rec.update(vlm=sum(s) / len(s), vlm_model=args.vlm_model)
         if n % 25 == 0:
             write_json(out_path, scores)
             print(f'  {n}/{len(order)}', flush=True)
@@ -249,7 +251,7 @@ def fmt(k, n):
     return f'{p:5.1%} [{lo:.1%}-{hi:.1%}] ({k}/{n})'
 
 
-def build_report(items, scores, ivl_threshold=0.5, yolo_threshold=0.5):
+def build_report(items, scores, vlm_threshold=0.5, yolo_threshold=0.5):
     """Sensitivity/specificity tables from set.json + scores.json (pure; unit-tested)."""
     meta = fc.MetadataFilter(negative_keywords=fc.COMMON_NEGATIVE_KEYWORDS + DASHCAM_EXTRA_NEGATIVES)
     rows = []
@@ -265,7 +267,7 @@ def build_report(items, scores, ivl_threshold=0.5, yolo_threshold=0.5):
                 'meta': meta.check({**m, 'id': vid}).accepted,
                 'yolo': s['street_fraction'] >= yolo_threshold,
                 'person': s['pedestrian'],
-                'ivl': (s['internvl'] >= ivl_threshold) if 'internvl' in s else None,
+                'vlm': (s['vlm'] >= vlm_threshold) if 'vlm' in s else None,
             }
         )
     pos = [r for r in rows if r['label'] == 1]
@@ -276,9 +278,9 @@ def build_report(items, scores, ivl_threshold=0.5, yolo_threshold=0.5):
         'metadata + YOLO (default)': lambda r: r['meta'] and r['yolo'],
         'metadata + YOLO + person': lambda r: r['meta'] and r['yolo'] and r['person'],
     }
-    if all(r['ivl'] is not None for r in rows) and rows:
-        configs['InternVL3 only'] = lambda r: r['ivl']
-        configs['metadata + InternVL3'] = lambda r: r['meta'] and r['ivl']
+    if all(r['vlm'] is not None for r in rows) and rows:
+        configs['VLM only'] = lambda r: r['vlm']
+        configs['metadata + VLM'] = lambda r: r['meta'] and r['vlm']
     table = {}
     for name, rule in configs.items():
         table[name] = {
@@ -298,12 +300,14 @@ def build_report(items, scores, ivl_threshold=0.5, yolo_threshold=0.5):
 def cmd_report(args):
     items = read_json(_path(args.out_dir, 'set.json'))
     scores = read_json(_path(args.out_dir, 'scores.json'))
-    rep = build_report(items, scores, args.internvl3_threshold, args.yolo_threshold)
-    for backend in ('yolo_model', 'internvl_model'):
+    for backend in ('yolo_model', 'vlm_model'):
         models = sorted({s.get(backend, 'not recorded') for s in scores.values()})
         if len(models) > 1:
             sys.exit(f"Error: scores.json mixes {backend} values ({', '.join(models)}); run `score` to the end first")
         print(f'{backend}: {models[0]}')
+    vlm_threshold = fc.default_threshold(models[0]) if args.vlm_threshold is None else args.vlm_threshold
+    print(f'thresholds: YOLO {args.yolo_threshold}, VLM {vlm_threshold}')
+    rep = build_report(items, scores, vlm_threshold, args.yolo_threshold)
     print(f"{rep['n_positives']} curated positives, {rep['n_negatives']} query-defined negatives\n")
     print(f'{"configuration":30}{"sensitivity (curated kept)":36}{"specificity (negatives rejected)":36}')
     for name, t in rep['configs'].items():
@@ -369,17 +373,19 @@ def main(argv=None):
     c.add_argument('--n-pos', type=int, default=200)
     c.add_argument('--per-query', type=int, default=40)
     c.add_argument('--seed', type=int, default=2026)
+    c.add_argument('--queries', help='JSON file {group: search query} that replaces the built-in negative queries')
+    c.add_argument('--exclude', nargs='*', default=[], help='set.json files of earlier sets whose videos to leave out')
     c.set_defaults(func=cmd_collect)
-    s = sub.add_parser('score', help='Score every video with YOLO (and optionally InternVL3)')
+    s = sub.add_parser('score', help='Score every video with YOLO (and optionally a vision-language model)')
     s.add_argument('--out-dir', required=True)
     s.add_argument('--yolo-model', default='yolo26n.pt')
-    s.add_argument('--internvl3-model', default=None, help='e.g. OpenGVLab/InternVL3-1B-hf (omit to skip)')
+    s.add_argument('--vlm-model', default=None, help='e.g. allenai/Molmo3-8B (omit to skip)')
     s.add_argument('--device', default='auto', choices=['auto', 'cpu', 'cuda', 'mps'])
     s.set_defaults(func=cmd_score)
     r = sub.add_parser('report', help='Sensitivity / specificity tables')
     r.add_argument('--out-dir', required=True)
     r.add_argument('--yolo-threshold', type=float, default=0.5)
-    r.add_argument('--internvl3-threshold', type=float, default=0.5)
+    r.add_argument('--vlm-threshold', type=float, default=None, help='default: the validated value of the model')
     r.set_defaults(func=cmd_report)
     b = sub.add_parser('brightness', help='Check day/night thresholds against title cues')
     b.add_argument('--out-dir', required=True)

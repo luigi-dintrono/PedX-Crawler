@@ -30,7 +30,14 @@ if hasattr(sys.stderr, "reconfigure"):
 
 from contracts import CONTRACT_FIELDS, IDENTITY_FIELDS, city_identity, contract_values
 from dotenv import load_dotenv
-from filter_common import COMMON_NEGATIVE_KEYWORDS, FilterResult, MetadataFilter, time_of_day_from_title
+from filter_common import (
+    COMMON_NEGATIVE_KEYWORDS,
+    VLM_DEFAULT_MODELS,
+    FilterResult,
+    MetadataFilter,
+    default_threshold,
+    time_of_day_from_title,
+)
 from gazetteer import Gazetteer
 from googleapiclient.errors import HttpError
 from provenance import DecisionLog, environment_info, new_run_id, redact_argv, utc_now, write_manifest
@@ -829,12 +836,14 @@ def create_quality_filter(filter_type: str, **kwargs):
         from video_quality_filter_yolo import VideoQualityFilter
 
         return VideoQualityFilter(**kwargs)
-    elif filter_type == "internvl3":
-        from video_quality_filter_internvl3 import VideoQualityFilterInternVL3
+    elif filter_type in VLM_DEFAULT_MODELS:
+        from video_quality_filter_vlm import VideoQualityFilterVLM
 
-        return VideoQualityFilterInternVL3(**kwargs)
+        visual_filter = VideoQualityFilterVLM(**kwargs)
+        visual_filter.backend = filter_type  # recorded as `filter_backend` in discovery.csv
+        return visual_filter
     else:
-        raise ValueError(f"Unknown filter type: {filter_type}. Choose 'yolo' or 'internvl3'.")
+        raise ValueError(f"Unknown filter type: {filter_type}. Choose 'yolo', 'vlm' or 'internvl3'.")
 
 
 def parse_choice_list(raw: str, valid: tuple[str, ...], flag: str) -> list[str]:
@@ -951,19 +960,23 @@ def build_parser() -> argparse.ArgumentParser:
     visual = parser.add_argument_group('visual filter (stage 2)')
     visual.add_argument(
         '--filter',
-        choices=['none', 'yolo', 'internvl3'],
+        choices=['none', 'yolo', 'vlm', 'internvl3'],
         default=None,
-        help="Visual filter backend; overrides --enable-quality-filter/--filter-type",
+        help="Visual filter backend: 'yolo' = object detector, 'vlm' = vision-language model (Molmo3-8B), 'internvl3' = "
+        "'vlm' with its earlier default InternVL3-8B; overrides --enable-quality-filter/--filter-type",
     )
     visual.add_argument(
         '--filter-type',
-        choices=['yolo', 'internvl3'],
+        choices=['yolo', 'vlm', 'internvl3'],
         default='yolo',
         help='Legacy: backend for --enable-quality-filter',
     )
     visual.add_argument('--enable-quality-filter', action='store_true', help='Legacy: enable the visual filter')
     visual.add_argument(
-        '--threshold', type=float, default=None, help='Acceptance threshold on the mean frame score (default 0.5)'
+        '--threshold',
+        type=float,
+        default=None,
+        help='Acceptance threshold on the mean frame score (default: 0.2 for Molmo3-8B, 0.5 for everything else)',
     )
     visual.add_argument(
         '--frames', type=int, default=5, help='Frames sampled evenly across each video (default: 5; stream source only)'
@@ -984,12 +997,15 @@ def build_parser() -> argparse.ArgumentParser:
     visual.add_argument('--yolo-model', default='yolo26n.pt', help='Ultralytics YOLO checkpoint (default: yolo26n.pt)')
     visual.add_argument('--yolo-conf', type=float, default=0.25, help='YOLO detection confidence (default: 0.25)')
     visual.add_argument(
+        '--vlm-model',
         '--internvl3-model',
-        default='OpenGVLab/InternVL3-8B-hf',
-        help='InternVL3 -hf checkpoint (default: OpenGVLab/InternVL3-8B-hf)',
+        default=None,
+        help='Checkpoint for --filter vlm or internvl3 (defaults: '
+        + ', '.join(f'{k} = {v}' for k, v in VLM_DEFAULT_MODELS.items())
+        + ')',
     )
     visual.add_argument(
-        '--device', default='auto', choices=['auto', 'cpu', 'cuda', 'mps'], help='Device for InternVL3 (default: auto)'
+        '--device', default='auto', choices=['auto', 'cpu', 'cuda', 'mps'], help='Device for the vision-language model'
     )
     visual.add_argument(
         '--max-consecutive-errors',
@@ -1103,7 +1119,8 @@ def main():
     else:
         enable_filter = args.enable_quality_filter
         filter_type = args.filter_type
-    threshold = 0.5 if args.threshold is None else args.threshold
+    visual_model = args.yolo_model if filter_type == 'yolo' else args.vlm_model or VLM_DEFAULT_MODELS[filter_type]
+    threshold = default_threshold(visual_model) if args.threshold is None else args.threshold
 
     gazetteer = Gazetteer()
     if not gazetteer.available:
@@ -1130,7 +1147,7 @@ def main():
         + (f", max age {args.max_upload_months} months" if args.max_upload_months else '')
     )
     filter_desc = (
-        f"{filter_type} (threshold {threshold}, frame source {args.frame_source}, up to {args.frames} stream frames)"
+        f"{filter_type} ({visual_model}, threshold {threshold}, frame source {args.frame_source}, up to {args.frames} stream frames)"
         if enable_filter
         else 'disabled'
     )
@@ -1198,11 +1215,9 @@ def main():
             'js_runtime': None if args.ytdlp_js_runtime == 'none' else args.ytdlp_js_runtime,
         }
         if filter_type == 'yolo':
-            filter_kwargs.update(
-                yolo_model_path=args.yolo_model, conf=args.yolo_conf, require_person=args.require_person
-            )
+            filter_kwargs.update(yolo_model_path=visual_model, conf=args.yolo_conf, require_person=args.require_person)
         else:
-            filter_kwargs.update(model_name=args.internvl3_model, device=args.device)
+            filter_kwargs.update(model_name=visual_model, device=args.device)
         try:
             visual_filter = create_quality_filter(filter_type, **filter_kwargs)
             print(f"Visual filter ({filter_type}) initialized")
