@@ -15,7 +15,7 @@ clips of pedestrian crossings - is still available as `--profile crossing`.)
 ```
 cities file ─► search streams ─► candidates ─► metadata filter ─► visual filter ─► discovery.csv
  (City,CC,     (query × language   (YouTube      (stage 1: always   (stage 2: optional,   + runs/<id>/
-  Local name)   × duration)         search)       on, no ML)         YOLO or InternVL3)     decisions.csv
+  Local name)   × duration)         search)       on, no ML)         YOLO or a VLM)         decisions.csv
                                                                                             manifest.json
 ```
 
@@ -30,7 +30,7 @@ cities file ─► search streams ─► candidates ─► metadata filter ─�
 3. **Metadata filter** (always on) - rejects live streams, videos outside 4 min - 3 h, 360°
    video, `#shorts`, game footage / simulators, compilations, time-lapses and videos whose
    title says they are sped up (`3x Speed`). See [crawler/QUALITY_FILTER_README.md](crawler/QUALITY_FILTER_README.md).
-4. **Visual filter** (optional) - scores frames with YOLO or InternVL3 and accepts or
+4. **Visual filter** (optional) - scores frames with YOLO or a vision-language model (VLM) and accepts or
    rejects. Frames come from YouTube's 3 public thumbnail frames by default. 720p frames
    spread across the video are available with `--frame-source stream`; see
    [Visual filter access](#visual-filter-access). Validation results are in
@@ -40,7 +40,7 @@ cities file ─► search streams ─► candidates ─► metadata filter ─�
 ## Quick start
 
 ```bash
-make install-dev          # core + test deps (or: make install-yolo / install-internvl3)
+make install-dev          # core + test deps (or: make install-yolo / install-vlm)
 make setup                # copies .env.example -> .env; add YOUTUBE_API_KEY
 make test-unit            # offline test suite, no key or network needed
 make dry-run              # print the search plan and quota estimate; spends nothing
@@ -49,7 +49,7 @@ make run                  # crawl data/cities.txt with the metadata filter
 
 On Windows pass `PYTHON=py` (e.g. `make test-unit PYTHON=py`); `python3` is usually a
 Microsoft Store stub there. Install the visual-filter extras only if you need them:
-`uv sync --extra yolo` or `uv sync --extra internvl3` (or the same extras with
+`uv sync --extra yolo` or `uv sync --extra vlm` (or the same extras with
 `pip install -e`). `--frame-source stream` also needs `ffmpeg` on your `PATH`.
 
 Get a YouTube Data API v3 key from the [Google Cloud Console](https://console.cloud.google.com/apis/library/youtube.googleapis.com).
@@ -126,13 +126,13 @@ dashcam window keeps about 96% of the curated PedX-Insight videos (2.2% are shor
 | `--min-duration` / `--max-duration S` | Metadata duration window in seconds (`0` = no max) | profile's |
 | `--max-upload-months N` | Reject videos older than N months before `--until` / run start | off |
 | `--require-title-keywords` | Also require a profile keyword in the title or tags | off |
-| `--filter {none,yolo,internvl3}` | Visual filter backend | none |
-| `--threshold F` | Acceptance threshold on the mean frame score | 0.5 |
+| `--filter {none,yolo,vlm,internvl3}` | Visual filter backend: `yolo` = object detector, `vlm` = vision-language model, `internvl3` = `vlm` with its earlier default InternVL3-8B | none |
+| `--threshold F` | Acceptance threshold on the mean frame score | 0.2 for Molmo3-8B, else 0.5 |
 | `--frame-source {thumbnails,stream,auto}` | `thumbnails`: YouTube's 3 public 320x180 frames; `stream`: 720p frames spread across the video (about 7 s per video); `auto`: stream until it becomes unavailable, then thumbnails | `thumbnails` |
 | `--frames N` | Frames sampled across each video (stream source only) | 5 |
 | `--require-person` | YOLO only: also require a person in a street-scene frame (off by default: it rejected 64% of curated videos) | off |
 | `--yolo-model`, `--yolo-conf` | YOLO checkpoint and detection confidence | `yolo26n.pt`, 0.25 |
-| `--internvl3-model`, `--device` | InternVL3 `-hf` checkpoint and device | `OpenGVLab/InternVL3-8B-hf`, `auto` |
+| `--vlm-model` (or `--internvl3-model`), `--device` | Hugging Face checkpoint and device for `vlm` and `internvl3` | `allenai/Molmo3-8B` (`vlm`), `OpenGVLab/InternVL3-8B-hf` (`internvl3`); `auto` |
 | `--ytdlp-cookies FILE` | `cookies.txt` for frame sampling | - |
 | `--ytdlp-js-runtime` | JS runtime for yt-dlp (`auto` = deno or node, `none` to disable) | `auto` |
 | `--max-consecutive-errors N` | Abort after N visual checks in a row could not be completed (`0` = never) | 5 |
@@ -216,8 +216,8 @@ which is explicitly labeled `uploader_metadata` rather than verified ground trut
 
 The default thresholds were checked against curated and query-defined sets without hand
 labels (see [Validation](crawler/QUALITY_FILTER_README.md#validation): metadata + YOLO kept
-84% of curated videos and rejected 90% of off-topic ones; metadata + InternVL3-1B kept 92% and
-rejected all 100 sampled off-topic videos, with the caveats listed there). For a
+86% of curated videos and rejected 75% to 90% of off-topic ones; metadata + Molmo3-8B kept 94%
+to 95% and rejected 91% to 98%, with the caveats listed there). For a
 publishable estimate you still need hand labels. The label-free validation is reproducible
 with `scripts/validate_filters.py` (`collect`, `score`, `report`; about 1,000 API units), and
 `scripts/evaluate_filter.py` produces and scores hand labels:
@@ -325,7 +325,7 @@ crawler/
   search_profiles.py               # profiles, localized query templates, stream building
   filter_common.py                 # metadata filter, frame sampler, VisualFilter base class
   video_quality_filter_yolo.py     # YOLO backend
-  video_quality_filter_internvl3.py# InternVL3 backend (native Transformers)
+  video_quality_filter_vlm.py      # vision-language-model backend (native Transformers)
   video_access.py                  # yt-dlp stream resolution + localhost range proxy for ffmpeg
   youtube_api.py                   # YouTube Data API client (key sent as a header)
   gazetteer.py                     # offline GeoNames city / country lookup
@@ -337,6 +337,8 @@ scripts/
   discovery_to_mapping.py          # Crawler -> PedX-Insight bridge
   evaluate_filter.py               # label sampling + precision/recall estimation
   validate_filters.py              # reproduces the label-free validation in QUALITY_FILTER_README.md
+  validation_queries_confirm.json  # negative queries of the confirmatory set
+data/validation/vlm_scores.csv     # per-video scores behind the published validation
 data/cities*.txt, data/outputs/    # inputs; committed reference outputs
 pyproject.toml, uv.lock            # dependencies, optional extras, pinned versions
 ```
@@ -350,6 +352,7 @@ The code in this repository is released under the [MIT License](LICENSE). Option
 | Component | Installed by | License |
 |---|---|---|
 | Ultralytics and its `yolo26n.pt` weights | `yolo` extra | [AGPL-3.0](https://github.com/ultralytics/ultralytics/blob/main/LICENSE) or a commercial license |
-| InternVL3 weights | downloaded on first use of `--filter internvl3` | [Qwen license](https://huggingface.co/OpenGVLab/InternVL3-8B-hf), as declared on the model card |
+| Molmo3-8B weights | downloaded on first use of `--filter vlm` (34.8 GB) | [Apache-2.0](https://huggingface.co/allenai/Molmo3-8B), as declared on the model card |
+| InternVL3 weights | downloaded on first use of `--filter internvl3` (15.9 GB) | [Qwen license](https://huggingface.co/OpenGVLab/InternVL3-8B-hf), as declared on the model card |
 
-If you distribute the crawler together with Ultralytics, or offer the YOLO filter as a network service, the AGPL-3.0 terms apply to that combination. The core crawler and the `internvl3` extra do not install Ultralytics.
+If you distribute the crawler together with Ultralytics, or offer the YOLO filter as a network service, the AGPL-3.0 terms apply to that combination. The core crawler and the `vlm` extra do not install Ultralytics.

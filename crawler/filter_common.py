@@ -4,7 +4,7 @@
   crawler (unless --no-metadata-filter), independent of the visual backends.
 * FrameSampler   - grabs frames spread across the whole video with yt-dlp and ffmpeg.
 * ThumbnailSampler - YouTube's public thumbnail frames, for when the stream is refused.
-* VisualFilter   - base class for the stage-2 backends (YOLO, InternVL3): sample
+* VisualFilter   - base class for the stage-2 backends (YOLO, vision-language model): sample
   frames, score each one, aggregate, and report a FilterResult that distinguishes
   "rejected" from "could not be checked" (error=True).
 
@@ -573,6 +573,19 @@ def make_sampler(frame_source: str, temp_dir: str = 'tmp', n_frames: int = 5, **
     if frame_source == 'stream':
         return stream
     return AutoSampler(stream, ThumbnailSampler(temp_dir=temp_dir))
+
+
+# Default checkpoint per --filter value. `internvl3` keeps the model that was the default before Molmo3.
+VLM_DEFAULT_MODELS = {'vlm': 'allenai/Molmo3-8B', 'internvl3': 'OpenGVLab/InternVL3-8B-hf'}
+
+# Molmo3's P(yes) runs lower than that of the other models: at 0.5 it rejects 11.7% of the curated
+# videos in the confirmatory set, at 0.2 0.9%. The metadata filter rejects a further share. Chosen on
+# one set and confirmed on another (QUALITY_FILTER_README.md, Validation).
+MODEL_THRESHOLDS = {'allenai/Molmo3-8B': 0.2}
+
+
+def default_threshold(model_name: str) -> float:
+    return MODEL_THRESHOLDS.get(model_name, 0.5)
 
 
 class VisualFilter:

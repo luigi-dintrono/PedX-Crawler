@@ -10,15 +10,15 @@ OUTPUT ?= data/outputs/discovery.csv
 DISCOVERY ?= data/outputs/discovery.csv
 INSIGHT ?= ../PedX-Insight
 
-.PHONY: help install install-yolo install-internvl3 install-eval install-dev install-locked lint setup \
-        run run-verbose dry-run run-yolo run-internvl3 smoke test test-unit \
+.PHONY: help install install-yolo install-vlm install-eval install-dev install-locked lint setup \
+        run run-verbose dry-run run-yolo run-vlm smoke test test-unit \
         bridge label-sample evaluate clean clean-runs clean-temp ci-run
 
 help:
 	@echo "PedX Crawler - available targets:"
 	@echo "  install            - core dependencies (crawl + bridge, no ML)"
 	@echo "  install-yolo       - core + YOLO visual filter"
-	@echo "  install-internvl3  - core + InternVL3 visual filter"
+	@echo "  install-vlm        - core + vision-language-model visual filter"
 	@echo "  install-eval       - core + filter-evaluation script deps"
 	@echo "  install-dev        - core + test deps (pytest)"
 	@echo "  install-locked     - exact versions from uv.lock (needs uv): core + test deps"
@@ -27,7 +27,7 @@ help:
 	@echo "  dry-run            - print the search plan + quota estimate, no API calls"
 	@echo "  run                - crawl with the metadata filter (profile: dashcam)"
 	@echo "  run-yolo           - crawl + YOLO visual filter"
-	@echo "  run-internvl3      - crawl + InternVL3 visual filter"
+	@echo "  run-vlm            - crawl + vision-language-model filter (Molmo3-8B)"
 	@echo "  smoke              - tiny live crawl (2 per city, greedy sampling) to check your setup"
 	@echo "  test-unit          - offline pytest suite (no API key / network)"
 	@echo "  bridge             - convert discovery.csv into PedX-Insight's mapping CSVs"
@@ -44,8 +44,8 @@ install:
 install-yolo:
 	$(PYTHON) -m pip install -e ".[yolo]"
 
-install-internvl3:
-	$(PYTHON) -m pip install -e ".[internvl3]"
+install-vlm:
+	$(PYTHON) -m pip install -e ".[vlm]"
 
 install-eval:
 	$(PYTHON) -m pip install -e ".[eval]"
@@ -80,8 +80,8 @@ run-verbose: run
 run-yolo:
 	$(PYTHON) crawler/pedx-crawler.py --filter yolo --cities-file $(CITIES) --output $(OUTPUT) --append --verbose
 
-run-internvl3:
-	$(PYTHON) crawler/pedx-crawler.py --filter internvl3 --cities-file $(CITIES) --output $(OUTPUT) --append --verbose
+run-vlm:
+	$(PYTHON) crawler/pedx-crawler.py --filter vlm --cities-file $(CITIES) --output $(OUTPUT) --append --verbose
 
 # Tiny live crawl into a throwaway file; costs ~100-200 quota units per city.
 smoke:

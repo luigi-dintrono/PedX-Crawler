@@ -22,15 +22,16 @@ yolo = [
     "yt-dlp[default]>=2026.12.12",
     "Pillow>=13.0.0",
 ]
-# Visual filter, InternVL3 backend (native Transformers, no trust_remote_code):
-# `pip install -e ".[internvl3]"`. Install a CUDA build of torch first if you want a GPU.
-internvl3 = [
+# Visual filter, vision-language-model backend (native Transformers, no trust_remote_code):
+# `pip install -e ".[vlm]"`. Install a CUDA build of torch first if you want a GPU.
+vlm = [
     "torch>=2.16.0",
     "torchvision>=0.29.2",
     "transformers>=5.27.1",
     "yt-dlp[default]>=2026.12.12",
     "Pillow>=13.0.0",
 ]
+internvl3 = ["pedx-crawler[vlm]"]  # the extra's name before Molmo3 became the default
 # scripts/evaluate_filter.py
 eval = [
     "numpy>=2.5.5",

@@ -28,10 +28,10 @@ def _item(label, group, name='Driving in Paris 4K', duration=1200):
     }
 
 
-def _score(street, person=True, internvl=None):
+def _score(street, person=True, vlm=None):
     s = {'street_fraction': street, 'pedestrian': person, 'person_frames': 1, 'luma': [100.0] * 3}
-    if internvl is not None:
-        s['internvl'] = internvl
+    if vlm is not None:
+        s['vlm'] = vlm
     return s
 
 
@@ -62,16 +62,16 @@ def test_report_counts_and_combinations(vf):
     assert c['metadata + YOLO (default)']['rejected_negatives'] == [2, 3]
     assert rep['by_group']['hard:gta']['metadata + YOLO (default)'] == [1, 1]
     assert rep['by_group']['hard:car-interior']['metadata + YOLO (default)'] == [0, 1]
-    assert 'InternVL3 only' not in c  # no InternVL scores -> no such rows
+    assert 'VLM only' not in c  # no VLM scores -> no such rows
 
 
-def test_report_includes_internvl_when_scored(vf):
+def test_report_includes_vlm_when_scored(vf):
     items = {'p': _item(1, 'curated'), 'n': _item(0, 'easy:vlog', 'vlog')}
-    scores = {'p': _score(1.0, internvl=0.9), 'n': _score(1.0, internvl=0.1)}
+    scores = {'p': _score(1.0, vlm=0.9), 'n': _score(1.0, vlm=0.1)}
     c = vf.build_report(items, scores)['configs']
-    assert c['InternVL3 only'] == {'kept_curated': [1, 1], 'rejected_negatives': [1, 1]}
-    assert c['metadata + InternVL3']['kept_curated'] == [1, 1]
-    assert vf.build_report(items, scores, ivl_threshold=0.95)['configs']['InternVL3 only']['kept_curated'] == [0, 1]
+    assert c['VLM only'] == {'kept_curated': [1, 1], 'rejected_negatives': [1, 1]}
+    assert c['metadata + VLM']['kept_curated'] == [1, 1]
+    assert vf.build_report(items, scores, vlm_threshold=0.95)['configs']['VLM only']['kept_curated'] == [0, 1]
 
 
 def test_report_skips_unscored_videos(vf):
@@ -107,21 +107,62 @@ def test_scores_are_recomputed_for_another_checkpoint(vf, tmp_path, monkeypatch,
         return Filter
 
     yolo = types.SimpleNamespace(VideoQualityFilter=backend(1.0, {'pedestrian': True, 'counts': {}}))
-    internvl = types.SimpleNamespace(VideoQualityFilterInternVL3=backend(0.9, {}))
+    vlm = types.SimpleNamespace(VideoQualityFilterVLM=backend(0.9, {}))
     monkeypatch.setitem(sys.modules, 'video_quality_filter_yolo', yolo)
-    monkeypatch.setitem(sys.modules, 'video_quality_filter_internvl3', internvl)
+    monkeypatch.setitem(sys.modules, 'video_quality_filter_vlm', vlm)
     monkeypatch.setattr(vf.fc, 'frame_luma', lambda path: 100.0)
     out = str(tmp_path)
     vf.write_json(tmp_path.joinpath('set.json').as_posix(), {'p': _item(1, 'curated'), 'n': _item(0, 'easy')})
     for model in ('1B', '1B', '8B'):
-        vf.main(['score', '--out-dir', out, '--yolo-model', 'n.pt', '--internvl3-model', model])
+        vf.main(['score', '--out-dir', out, '--yolo-model', 'n.pt', '--vlm-model', model])
     assert runs == ['n.pt', '1B', 'n.pt', '1B', '8B', '8B']
     vf.main(['report', '--out-dir', out])
-    assert 'internvl_model: 8B' in capsys.readouterr().out
+    assert 'vlm_model: 8B' in capsys.readouterr().out
 
     path = tmp_path.joinpath('scores.json').as_posix()
     scores = vf.read_json(path)
-    scores['p']['internvl_model'] = '1B'  # an interrupted run
+    scores['p']['vlm_model'] = '1B'  # an interrupted run
     vf.write_json(path, scores)
-    with pytest.raises(SystemExit, match='mixes internvl_model'):
+    with pytest.raises(SystemExit, match='mixes vlm_model'):
         vf.main(['report', '--out-dir', out])
+
+
+def test_collect_takes_other_queries_and_leaves_out_earlier_videos(vf, tmp_path, monkeypatch):
+    """A confirmatory set must not share videos with the set on which thresholds were chosen."""
+
+    class _Request:
+        def __init__(self, items):
+            self.items = items
+
+        def execute(self):
+            return {'items': self.items}
+
+    asked = []
+
+    class _YouTube:
+        def search(self):
+            def _list(q, **_):
+                asked.append(q)
+                return _Request([{'id': {'videoId': v}} for v in ('old_neg', 'new_neg')])
+
+            return types.SimpleNamespace(list=_list)
+
+        def videos(self):
+            def _list(part, id):
+                details = {'snippet': {'title': 't'}, 'contentDetails': {'duration': 'PT10M'}}
+                return _Request([{'id': v, **details} for v in id.split(',')])
+
+            return types.SimpleNamespace(list=_list)
+
+    mapping, queries, earlier = tmp_path / 'mapping.csv', tmp_path / 'queries.json', tmp_path / 'earlier.json'
+    mapping.write_text('videos\n"[old_pos,new_pos]"\n', encoding='utf-8')
+    vf.write_json(str(queries), {'hard:boat': 'boat tour'})
+    vf.write_json(str(earlier), {'old_pos': {}, 'old_neg': {}})
+    monkeypatch.setattr(vf, '_youtube', _YouTube)
+    monkeypatch.setattr(vf, '_download_thumbnails', lambda items, out_dir: {v: ['a', 'b', 'c'] for v in items})
+    out = tmp_path / 'out'
+    command = ['collect', '--mapping', str(mapping), '--out-dir', str(out)]
+    vf.main([*command, '--queries', str(queries), '--exclude', str(earlier)])
+    items = vf.read_json(str(out / 'set.json'))
+    assert {v: m['group'] for v, m in items.items()} == {'new_pos': 'curated', 'new_neg': 'hard:boat'}
+    assert asked == ['boat tour']

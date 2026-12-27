@@ -111,6 +111,42 @@ def test_dry_run_spends_nothing(pedx, tmp_path, monkeypatch, capsys):
     assert 'Estimated search quota: 600' in out  # balanced: JP 4 streams + GB 2 streams
 
 
+@pytest.mark.parametrize(
+    "argv,model,threshold",
+    [
+        (['--filter', 'vlm'], 'allenai/Molmo3-8B', 0.2),
+        (['--filter', 'internvl3'], 'OpenGVLab/InternVL3-8B-hf', 0.5),  # commands of earlier runs keep their meaning
+        (['--filter', 'internvl3', '--internvl3-model', 'OpenGVLab/InternVL3-1B-hf'], 'OpenGVLab/InternVL3-1B-hf', 0.5),
+        (['--filter', 'vlm', '--vlm-model', 'Qwen/Qwen3.5-9B'], 'Qwen/Qwen3.5-9B', 0.5),
+        (['--filter', 'vlm', '--threshold', '0.35'], 'allenai/Molmo3-8B', 0.35),
+        (['--filter', 'yolo'], 'yolo26n.pt', 0.5),
+    ],
+)
+def test_visual_model_and_its_threshold(pedx, tmp_path, monkeypatch, argv, model, threshold):
+    """Molmo3's scores run lower, so the default threshold depends on the model; the manifest records both."""
+    created = {}
+
+    def _create(filter_type, **kwargs):
+        created.update(kwargs)
+        name = kwargs.get('model_name') or kwargs['yolo_model_path']
+        return types.SimpleNamespace(backend=filter_type, model_name=name, threshold=kwargs['threshold'])
+
+    monkeypatch.setattr(pedx, 'create_quality_filter', _create)
+    base = ['prog', '--api-key', 'x', '--cities-file', str(_cities(tmp_path)), '--output', str(tmp_path / 'out.csv')]
+    _run_main(pedx, monkeypatch, FakeYouTube({}, {}), [*base, '--runs-dir', str(tmp_path / 'runs'), *argv])
+    manifest = json.loads(next((tmp_path / 'runs').glob('*/manifest.json')).read_text(encoding='utf-8'))
+    recorded = manifest['parameters']
+    assert (recorded['visual_filter'], recorded['visual_model'], recorded['threshold']) == (argv[1], model, threshold)
+    assert created['threshold'] == threshold
+
+
+@pytest.mark.parametrize("filter_type", ['vlm', 'internvl3'])
+def test_filter_backend_label_is_the_requested_filter(pedx, vlm_filter, tmp_path, monkeypatch, filter_type):
+    monkeypatch.setitem(sys.modules, 'video_quality_filter_vlm', vlm_filter)
+    f = pedx.create_quality_filter(filter_type, model_name='allenai/Molmo3-8B', device='cpu', temp_dir=str(tmp_path))
+    assert (f.backend, f.threshold) == (filter_type, 0.2)  # the filter alone resolves the same threshold
+
+
 def test_filter_init_failure_aborts(pedx, tmp_path, monkeypatch):
     """--filter yolo with an unloadable model must exit non-zero, not crawl unfiltered."""
 

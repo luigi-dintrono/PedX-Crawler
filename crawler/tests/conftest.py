@@ -115,8 +115,8 @@ def yolo_filter(monkeypatch):
 
 
 @pytest.fixture
-def internvl3_filter(monkeypatch):
-    """The InternVL3 filter module, with torch/transformers stubbed (no weights)."""
+def vlm_filter(monkeypatch):
+    """The vision-language-model filter module, with torch/transformers stubbed (no weights)."""
     _stub(
         monkeypatch,
         'torch',
@@ -142,11 +142,11 @@ def internvl3_filter(monkeypatch):
         monkeypatch,
         'transformers',
         AutoProcessor=types.SimpleNamespace(
-            from_pretrained=lambda *a, **k: types.SimpleNamespace(tokenizer=_FakeTokenizer())
+            from_pretrained=lambda *a, **k: types.SimpleNamespace(tokenizer=_FakeTokenizer(), chat_template='')
         ),
         AutoModelForImageTextToText=types.SimpleNamespace(from_pretrained=lambda *a, **k: _FakeModel()),
     )
-    return _load('video_quality_filter_internvl3.py', 'internvl3_under_test')
+    return _load('video_quality_filter_vlm.py', 'vlm_under_test')
 
 
 # --- Fake YouTube API client (shared by crawler tests) -----------------------
